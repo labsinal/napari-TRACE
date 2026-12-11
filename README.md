@@ -69,11 +69,21 @@ validate that accepted batch with a random sample and an empirical error rate.
   a continuous path.
 - Nuclear morphometry: per-frame Nuclear Irregularity Index (NII) and its
   components (aspect, area/box, radius ratio, roundness) computed from the mask,
-  plottable and exported.
+  plottable and exported, plus variants with a less biased perimeter (Crofton)
+  and an orientation-independent area/box (minimum rotated rectangle).
+- Optional **whole-cell (cytoplasm) mask**: loaded, painted and saved like the
+  nucleus mask. On save each nucleus is paired with the cell that holds most of
+  it, the pairing is reviewed in a list (conflicts, unpaired nuclei, orphan
+  cells), and the Cellular Irregularity Index (CII, CellMorph) of every paired
+  cell goes to the table. With an ERK-KTR channel, the cytoplasm can also be
+  measured as cell minus nucleus, next to the classic ring.
+- **Assisted refine** of a badly segmented cell, after CloMA: paint a thick label
+  over it and the tool keeps only the painted pixels brighter than an Otsu
+  threshold computed inside the paint.
 - Statistics: lifetime, migration, motility, area, growth, outcomes, divisions,
   MSD, a temporal-gradient boxplot, per-cell trajectory plots and a custom plot.
 - Video export (single cell or full screen) and a per-track CSV summary.
-- Atomic, backed-up saving that never touches your original files, and writes
+- Atomic saving (with an optional backup of the previous files) that never touches your original files, and writes
   derived export tables on save (per-frame features, accumulated time-windows,
   per-track summary, plus a validated-cells copy of each).
 
@@ -170,7 +180,7 @@ pip show napari-TRACE
 Every launch also prints one line naming the versions actually in use:
 
 ```text
-napari-TRACE 0.8.0 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
+napari-TRACE 0.8.1 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
 ```
 
 Keep that line with your results. Shape and texture features are computed
@@ -222,6 +232,8 @@ project/                       # run from here
     ├── treatment.py           # treatment-phase logic (control/treated/washout)
     ├── curation_ops.py        # curation operations (merge, swap, flags, lineage)
     ├── analysis.py            # centroids, anomalies, morphology, per-track summary
+    ├── cells.py               # nucleus <-> whole-cell pairing and the CII table
+    ├── refine.py              # assisted refine of a painted label (Otsu in the paint)
     ├── lineage.py             # genealogy (classification, validation, relinking)
     ├── triage.py              # confidence scoring and the triage queue
     ├── validation.py          # validation-sample session and reliability plot
@@ -406,9 +418,13 @@ An empty outcome means the cell is not curated yet.
 is the whole connected genealogy; its root is the oldest ancestor. Linking a
 mother to a daughter flags the mother as Mitosis.
 
-**Reserved ID ranges.** Normal editable IDs: 1–999,999. Quarantine (evicted /
-orphan cells, ignored in diagnostics and dropped on save): 1,000,000–2,000,000. A
-transient offset is used only during re-sequencing and never reaches disk.
+**Reserved ID ranges.** Normal editable IDs: 1 to 999,999,999 (up to 9 digits,
+so tables curated with the old "Re-sequence tree" op still fit). Quarantine
+(evicted or flagged cells, ignored in diagnostics and exports; their table rows
+are dropped on save, their mask pixels are kept): 1,000,000,000 to 1,499,999,999.
+A transient offset from 2,000,000,000 is used only while relabelling and never
+reaches disk. Unpaired whole-cell labels start at 3,500,000,000. Everything stays
+below the uint32 mask limit (about 4.29e9).
 
 **Nuclear morphometry (NII).** From the mask, the tool computes per cell and
 frame the Nuclear Irregularity Index after Filippi-Chiela et al. (2012):
@@ -419,9 +435,37 @@ disc sits near 2.2; irregular, elongated or multilobed nuclei score higher. The
 NII and its components are available as statistics (trajectory timeseries, custom
 plot via the per-track summary) and in the export tables.
 
+**NII variants.** Two biases of the classic columns are measured on shapes of
+known perimeter. The default perimeter (scikit-image, 4-connectivity, numerically
+equal to a polygon through the boundary pixel centres) reads +4.9 % on a disc of
+radius 30 px and −5 % on a 20 px square; `perimeter_crofton` stays within 1 % on
+discs of radius ≥ 30 px. Area/box uses the image-axis bounding box, so it drops
+when an object turns diagonal without changing shape; `area_box_rot` uses the
+minimum rotated rectangle. The variants are extra columns (`roundness_crofton`,
+`area_box_rot`, `nii_crofton`, `nii_rot`, `nii_rot_crofton`) and never replace
+the originals, so earlier NII values stay reproducible. Which perimeter
+Image-Pro Plus uses is not stated in its manual beyond "polygonal outline";
+compare on your own objects before mixing values from the two programs.
+
+**Whole-cell mask and CII.** A second label mask, covering the whole cell, can be
+added next to the nucleus mask. Pairing is computed, never stored by hand: a
+nucleus is paired with the cell that contains the largest share of its pixels,
+if that share is at least the *minimum nucleus fraction* (default 0.5). A cell
+claimed by two or more nuclei is a **conflict**: it is marked and left unpaired.
+On save the cell mask is relabelled so a paired cell carries its nucleus's
+`track_id`; every other cell gets an ID from 3,500,000,000 upward, so it can
+never collide with a track. The Cellular Irregularity Index (Quaiato de Oliveira
+et al. 2025, CellMorph) is the same formula as the NII applied to the cell:
+`CII = aspect − area/box + radius_ratio + roundness`.
+
 **Undo.** Every operation is undoable with **Ctrl+Z** or the Undo button; the
 history holds the last 10 actions. Operations that rewrite the whole movie
 snapshot the entire stack; the rest snapshot only the frames they touch.
+Curator operations and brush edits share **one timeline**: Ctrl+Z undoes the
+latest of either, in the order they happened, whichever layer is selected
+(napari's own brush undo would otherwise take Ctrl+Z whenever a mask layer is
+active). Brush redo (Ctrl+Shift+Z) is off on the mask layers, because a redone
+stroke would be missing from that timeline.
 
 ---
 
@@ -461,8 +505,8 @@ keep their napari meaning, so painting masks by hand is unaffected.
 | `Shift` + `v` | Cycle which single channel is shown solo |
 | `.` | Jump to next unreviewed lineage |
 | `,` | Jump to next cell without lineage |
-| `Ctrl` + `Z` | Undo |
-| `Ctrl` + `S` | Save all (backup + atomic) |
+| `Ctrl` + `Z` | Undo (curator operations and brush edits, latest first) |
+| `Ctrl` + `S` | Save all (atomic, optional backup) |
 
 Because the shortcuts are single keys on the canvas, a stray keypress while a cell
 is selected can apply an unintended edit; `Ctrl+Z` reverts it.
@@ -645,6 +689,51 @@ Very large trees are truncated to stay legible.
 **Validate lineage topology.** Reports biologically impossible configurations: a
 mother with more than two daughters, a daughter appearing at/before its mother, or
 a mother still alive after dividing. It only reports; it does not fix.
+
+### Whole-cell mask and assisted refine
+
+Both live in collapsed sections of the panel.
+
+**WHOLE-CELL MASK (cytoplasm).**
+
+- **Add whole-cell (cytoplasm) mask...** takes a folder of per-frame masks
+  (matched to the movie frames by file name, like extra channels) or a single
+  stack, checks that its shape equals the nucleus mask, and copies it into the
+  working folder. It is reloaded automatically when the session is reopened.
+- **Minimum nucleus fraction** sets the pairing rule (see Core concepts).
+- **Pair nuclei <-> cells and review** opens a list of conflicts (marked when
+  they sit near a division), unpaired nuclei and orphan cells, with counts and
+  the paired fraction per frame. Double-click jumps to that frame and nucleus
+  and selects the cell's label on the cell layer, ready to repaint. Repaint the cell layer, then run the review again: pairing is
+  recomputed from the masks every time.
+- On **SAVE ALL** the table gains `cell_label`, `pair_status` (`paired`,
+  `conflict`, `unpaired`), `cell_area_px`, `cyto_area_px` (cell minus nucleus),
+  the cell shape columns (`cell_perimeter`, `cell_aspect`, `cell_area_box`,
+  `cell_radius_ratio`, `cell_roundness`), `cell_cii` and its variants
+  (`cell_roundness_crofton`, `cell_area_box_rot`, `cell_cii_crofton`,
+  `cell_cii_rot`, `cell_cii_rot_crofton`). The relabelled cell mask is written
+  back (backed up first when backup is on) and the pairing fraction is recorded
+  in the measurement provenance.
+
+**REFINE PAINTED CELL (CloMA-style).** The principle comes from the reference
+mode of CloMA (labsinal/CloMA).
+
+1. Pick the layer (**Nucleus mask** or **Whole-cell mask**) and the **threshold
+   image** (the channel where the object is bright). Changing the layer in that
+   box selects it and turns on napari's *preserve labels*, so a thick brush
+   paints only over background and does not eat the neighbours (tick it in the
+   layer controls if you keep the default layer).
+2. Paint thick over the badly segmented cell with its own label (set it with
+   the picker button in the layer controls or the label box; the `l` key is
+   the curator's Link shortcut, not napari's picker).
+   Catch some background around it: the threshold needs both classes.
+3. **Refine painted label (this frame)** computes Otsu on the painted pixels
+   only, keeps those above it, fills holes and keeps the largest connected
+   piece. The rest of the paint goes back to background. On the nucleus mask the
+   cell's centroid in the table is updated too; one Ctrl+Z reverts the refine.
+
+It assumes the object is brighter than its surroundings (fluorescence); on
+phase contrast or bright field it is not expected to work.
 
 ### Diagnostics and export
 
@@ -980,6 +1069,12 @@ bleed one cell's signal into another's ring.
   columns to the export, and writes `<base>_erk_ktr.csv`. A high C/N (low N/C)
   indicates active ERK signalling driving the KTR reporter out of the nucleus,
   per the ERK-KTR ring/annulus convention (Regot et al. 2014; Kudo et al. 2018).
+  When a whole-cell mask is loaded, a second cytoplasm estimate is added next to
+  the ring, never in its place: the paired cell minus every nucleus, giving
+  `<channel>_cytocell_*` statistics and `<channel>_cn_ratio_cellmask` /
+  `<channel>_cn_ratio_cellmask_mean`. Ring and cell mask sample different
+  cytoplasm (a thin perinuclear band against the whole cell), so compare the two
+  ratios on your data before adopting either.
 - **Measure 53BP1 nuclear texture (nucleus channel → features)** — for the
   selected **Nucleus channel**, computes nuclear median intensity, its standard
   deviation and coefficient of variation, plus the Haralick texture set, as a
@@ -1023,7 +1118,8 @@ Everything lives inside the `<experiment>_curated` working folder:
 |---|---|
 | working copies of CSV, mask, image | The working data, overwritten on save. |
 | `curator_meta.json` | Marks the folder as a curation session. |
-| `backups/<timestamp>/` | Copy of the files before each save. |
+| `backups/<timestamp>/` | Copy of the files before each save (when "Keep a backup of the previous files on save" is ticked, the default). |
+| `<base>_wholecell_stack.tif` or the copied cell-mask file | Working copy of the whole-cell mask, relabelled on save (paired cells carry the `track_id`). |
 | `curation_audit.log.csv` | One row per action (timestamp, action, IDs, detail). |
 | `lineage_review.json` | Which lineages (by root) you marked reviewed. |
 | `cell_validation.json` | Which individual cells you confirmed in a validation sample. |
@@ -1069,9 +1165,16 @@ and round-trips with the file.
   the whole stack for undo; the history keeps the last 10 steps.
 - **Swap / cut clears outcomes** of the swapped segment from the cut point on. If
   you had already set an outcome there, set it again.
-- **The pre-save quality filter can delete tracks** if you choose "Remove and save
-  clean". Tracks with a final outcome are exempt from the short/gap checks, but the
-  jump check still applies to any track.
+- **The pre-save quality filter removes tracks from the table** if you choose
+  "Quarantine and save clean". Their masks are kept under quarantine IDs and can
+  be brought back with "Rescue orphan masks" (one new ID per frame, so the track
+  identity has to be rebuilt). Tracks with a final outcome are exempt from the
+  short/gap checks, but the jump check still applies to any track.
+- **Pairing is geometric only.** A nucleus belongs to the cell that covers most
+  of it; nothing checks biology. Edits to either mask are per frame.
+- **The orientation-independent area/box is slower without OpenCV.** With the
+  `align` extra installed it uses `cv2.minAreaRect`; without it, a pure
+  SciPy fallback roughly doubles the save time of the morphometry.
 - **Automatic flags on load are heuristics.** Every mother becomes Mitosis and
   every cell that shrinks at the border becomes Exit. Review these; they do not
   overwrite outcomes you already set.

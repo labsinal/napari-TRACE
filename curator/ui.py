@@ -1579,7 +1579,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             return show_error("Pick the image to threshold.")
         f, lab = current_frame(), int(L.selected_label)
         if lab <= 0:
-            return show_error("Select the label you painted with (picker: L).")
+            return show_error("Select the label you painted with (label box or the layer's picker button).")
         try:
             keep, thr = refine_painted(np.asarray(L.data[f]), np.asarray(img[f]), lab)
         except ValueError as exc:
