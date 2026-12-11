@@ -402,14 +402,15 @@ def delete_track(state, a):
 # ---------------------------------------------------------------------------
 # Unified sync over a frame range
 # ---------------------------------------------------------------------------
-def sync_masks(state, frames, treatment_config):
+def sync_masks(state, frames, treatment_config, snapshot=True):
     """Reconcile the dataframe with the mask over *frames* (an iterable).
 
     "This frame" is just ``sync_masks(state, [current], cfg)``; whole-movie is
     ``sync_masks(state, range(n), cfg)``. Uses the vectorized centroid helper.
     """
     frames = list(frames)
-    state.save_state(frames=frames, label="sync masks")
+    if snapshot:   # False when the caller already took one (one Ctrl+Z)
+        state.save_state(frames=frames, label="sync masks")
     df = state.df
     updated = added = 0
     new_rows = []

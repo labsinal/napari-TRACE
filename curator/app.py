@@ -34,7 +34,7 @@ from . import config  # noqa: E402
 from .config import COL_FRAME, Thresholds  # noqa: E402
 from . import data_io, io_adapters, treatment as treat  # noqa: E402
 from .state import CuratorState  # noqa: E402
-from .dialogs import ColumnMappingDialog, TreatmentDialog  # noqa: E402
+from .dialogs import ColumnMappingDialog, TreatmentDialog, ask_stack_or_folder  # noqa: E402
 
 
 def ask_file(title, folder, file_filter):
@@ -119,25 +119,17 @@ def main():
         csv_path = ask_file("Select tracking CSV/TXT", work_dir, "Tables (*.csv *.txt)")
 
     if not mask_path and not mask_folder:
-        choice = QMessageBox.question(
-            None, "Mask source",
-            "Select a folder of individual TIF frames for the mask?\n"
-            "(No = select a single TIF stack file)",
-            QMessageBox.Yes | QMessageBox.No)
-        if choice == QMessageBox.Yes:
+        choice = ask_stack_or_folder("Mask source", "label mask")
+        if choice == "folder":
             mask_folder = ask_directory("Select mask frames folder", work_dir)
-        else:
+        elif choice == "stack":
             mask_path = ask_file("Select label mask stack", work_dir, "TIFF (*.tif *.tiff)")
 
     if not image_path and not image_folder:
-        choice = QMessageBox.question(
-            None, "Image source",
-            "Select a folder of individual TIF frames for the raw image?\n"
-            "(No = select a single TIF stack file)",
-            QMessageBox.Yes | QMessageBox.No)
-        if choice == QMessageBox.Yes:
+        choice = ask_stack_or_folder("Image source", "raw image")
+        if choice == "folder":
             image_folder = ask_directory("Select image frames folder", work_dir)
-        else:
+        elif choice == "stack":
             image_path = ask_file("Select raw image stack", work_dir, "TIFF (*.tif *.tiff)")
 
     if not csv_path:

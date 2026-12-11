@@ -2,7 +2,7 @@
 
 Synthetic session with a whole-cell mask in the meta: autoload, pairing review,
 SAVE ALL (CSV columns, relabelled cell mask, provenance, save twice), then the
-CloMA-style refine and the single Ctrl+Z timeline pressed through napari's own
+painting session (repaint + new cell, refine only those) and the Ctrl+Z timeline pressed through napari's own
 key resolution (mask layer active).
 """
 import json
@@ -57,9 +57,12 @@ def main():
     csv, mask_path, T = _session(work)
     df, masks, images, *_ = data_io.load_data(csv, mask_path, mask_path, None)
     state = CuratorState(df, masks)
+    images = images.astype(np.uint16)
+    bright = np.zeros(images.shape[1:], bool); bright[50:58, 40:50] = True
+    images[0][bright] = 9                               # a cell nobody segmented
     napari.run = lambda *a, **k: None
     from curator import ui
-    viewer = ui.build_viewer(state, images.astype(np.uint16), csv, mask_path, work,
+    viewer = ui.build_viewer(state, images, csv, mask_path, work,
                              treat.default_config(), Thresholds(min_valid_frames=1), None)
     assert "whole_cell_mask" in viewer.layers, "cell layer not autoloaded"
 
@@ -96,22 +99,34 @@ def main():
     assert len(os.listdir(os.path.join(work, "backups"))) == n_bak
     cb.setChecked(True)
 
-    # -- refine + one Ctrl+Z timeline, keys resolved by napari with the mask active
+    # -- painting session: repaint nucleus 4, add a new cell, refine only those,
+    #    one Ctrl+Z per step, keys resolved by napari with the mask active
     L = viewer.layers["cell_mask"]                      # nucleus layer
     viewer.layers.selection.active = L
     viewer.dims.set_current_step(0, 0)                  # napari 0.5 opens mid-movie
     press = viewer.window._qt_viewer._key_map_handler.press_key
     before = state.mask[0].copy()
+    press("m"); press("m")                              # pool IDs, not napari's max+1
+    assert L.selected_label == 6, L.selected_label
+    _click("Start painting session")
     yy, xx = np.mgrid[36:50, 76:90]
     L.data_setitem((np.zeros(yy.size, int), yy.ravel(), xx.ravel()), 4)   # thick brush
+    _click("New cell ID")
+    new = int(L.selected_label)
+    assert new == 7 and new not in state.mask, new
+    yy, xx = np.mgrid[46:62, 36:60]
+    L.data_setitem((np.zeros(yy.size, int), yy.ravel(), xx.ravel()), new)
     painted = state.mask[0].copy()
-    assert (painted == 4).sum() == 14 * 14
-    L.selected_label = 4
-    _click("Refine painted label")
-    assert ((state.mask[0] == 4) == (before == 4)).all(), "refine did not shrink to the nucleus"
-    press("Control-Z")                                  # undoes the refine (curator)
+    _click("Finish: refine")
+    assert ((state.mask[0] == 4) == (before == 4)).all(), "refine did not shrink nucleus 4"
+    assert ((state.mask[0] == new) == bright).all(), "new cell not refined to the signal"
+    assert (state.mask[0][before > 0] == before[before > 0]).all(), "untouched cells changed"
+    row = (state.df["frame"] == 0) & (state.df["track_id"] == new)
+    assert row.sum() == 1, "new cell has no table row"
+    press("Control-Z")                                  # undoes refine + sync (curator)
     assert (state.mask[0] == painted).all(), "Ctrl+Z did not undo the refine"
-    press("Control-Z")                                  # then the brush stroke (napari)
+    assert not ((state.df["frame"] == 0) & (state.df["track_id"] == new)).any()
+    press("Control-Z"); press("Control-Z")              # then the two brush strokes
     assert (state.mask[0] == before).all(), "Ctrl+Z did not undo the brush"
     print("UI SMOKE OK", work)
 

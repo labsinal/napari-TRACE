@@ -49,7 +49,7 @@ from .audit import AuditLog
 from .review import LineageReview
 from .validated import CellValidation
 from .triage_review import TriageReview
-from .dialogs import TreatmentDialog
+from .dialogs import TreatmentDialog, ask_stack_or_folder
 from .tree_plot import lineage_tree_figure
 from .ui_panels import (DiagnosticsDialog, RelinkDialog, GapFillDialog,
                         CellPairingDialog,
@@ -1422,15 +1422,13 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         from .channels import ChannelLayer
         from .dialogs import ChannelConfigDialog, apply_channel_config
         from . import io_adapters, data_io as _dio
-        choice = QMessageBox.question(
-            None, "Channel source",
-            "Select a folder of individual TIF frames?\n"
-            "(No = select a single TIF stack file)",
-            QMessageBox.Yes | QMessageBox.No)
-        if choice == QMessageBox.Yes:
+        choice = ask_stack_or_folder("Channel source", "channel")
+        if choice is None:
+            return
+        if choice == "folder":
             path = QFileDialog.getExistingDirectory(
                 None, "Select channel frames folder", work_dir)
-        else:
+        elif choice == "stack":
             path, _ = QFileDialog.getOpenFileName(
                 None, "Select channel TIF stack", work_dir, "TIFF (*.tif *.tiff)")
         if not path:
@@ -1490,15 +1488,13 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         import shutil
         import tifffile
         from . import io_adapters, channels as chmod, data_io as _dio
-        choice = QMessageBox.question(
-            None, "Whole-cell mask source",
-            "Select a folder of individual TIF mask frames?\n"
-            "(No = select a single TIF stack file)",
-            QMessageBox.Yes | QMessageBox.No)
-        if choice == QMessageBox.Yes:
+        choice = ask_stack_or_folder("Whole-cell mask source", "whole-cell mask")
+        if choice is None:
+            return
+        if choice == "folder":
             path = QFileDialog.getExistingDirectory(
                 None, "Select whole-cell mask frames folder", work_dir)
-        else:
+        elif choice == "stack":
             path, _ = QFileDialog.getOpenFileName(
                 None, "Select whole-cell mask TIF stack", work_dir, "TIFF (*.tif *.tiff)")
         if not path:
@@ -1555,57 +1551,104 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                              value=_REF_NUC)
     refine_image = ComboBox(label="Threshold image:", choices=_image_layer_choices,
                             value=LAYER_RAW)
-    btn_refine = PushButton(text="Refine painted label (this frame)")
-    lbl_refine = Label(value="Paint thick over the cell with its label, then refine.")
+    btn_refine = PushButton(text="Start painting session (this frame)")
+    btn_new_cell = PushButton(text="New cell ID (unused)")
+    lbl_refine = Label(value="Start, paint, then Finish: only painted cells are refined.")
+    _START, _FINISH = btn_refine.text, "Finish: refine the painted cells"
+    ref_sess = {}   # layer, frame, before (plane copy), is_nuc while a session is open
+
+    def _refine_layer():
+        is_nuc = refine_target.value == _REF_NUC
+        return is_nuc, (labels_layer if is_nuc else cell_mask["layer"])
+
+    def _fresh_id(is_nuc, L):
+        # Nucleus: the curator pool, never napari's max+1 (that lands in the
+        # quarantine range once quarantined IDs exist). Cells: max+1 is fine,
+        # pairing renumbers them anyway.
+        return state.reserve_id() if is_nuc else int(np.asarray(L.data).max()) + 1
+
+    def _new_track_id_key(layer):   # napari's "m" on the nucleus layer
+        layer.selected_label = state.reserve_id()
+    _bind_key(labels_layer.keymap, "m", _new_track_id_key, overwrite=True)
 
     @refine_target.changed.connect
     def _on_refine_target(value=None):
         # A thick brush must not eat the neighbours: paint over background only.
-        L = labels_layer if refine_target.value == _REF_NUC else cell_mask["layer"]
+        _, L = _refine_layer()
         if L is not None:
             L.preserve_labels = True
             viewer.layers.selection.active = L
 
-    @btn_refine.clicked.connect
-    def _refine():
-        """Keep only the painted pixels above Otsu (computed inside the paint)."""
-        from .refine import refine_painted
-        is_nuc = refine_target.value == _REF_NUC
-        L = labels_layer if is_nuc else cell_mask["layer"]
+    @btn_new_cell.clicked.connect
+    def _new_cell():
+        is_nuc, L = _refine_layer()
         if L is None:
             return show_error("Load a whole-cell mask first.")
+        L.selected_label = _fresh_id(is_nuc, L)
+        L.mode = "paint"
+        viewer.layers.selection.active = L
+        lbl_refine.value = f"Painting new cell {L.selected_label}."
+
+    @btn_refine.clicked.connect
+    def _refine():
+        """Toggle: open a painting session on this frame, or close it and refine
+        every label whose pixels changed (Otsu inside each label's paint).
+        Existing labels keep their ID; new ones keep the ID they were painted with."""
+        from .refine import refine_painted
+        if not ref_sess:
+            is_nuc, L = _refine_layer()
+            if L is None:
+                return show_error("Load a whole-cell mask first.")
+            f = current_frame()
+            ref_sess.update(layer=L, frame=f, is_nuc=is_nuc,
+                            before=np.asarray(L.data[f]).copy())
+            if is_nuc and id_a_input.value > 0:   # Shift+clicked before Start
+                L.selected_label = int(id_a_input.value)
+            L.preserve_labels = True
+            L.mode = "paint"
+            viewer.layers.selection.active = L
+            refine_target.enabled = False
+            btn_refine.text = _FINISH
+            lbl_refine.value = (f"Frame {f}: repaint a bad cell with its own ID "
+                                f"(layer picker), or press 'New cell ID'. Then Finish.")
+            return
+        L, f, before, is_nuc = (ref_sess[k] for k in ("layer", "frame", "before", "is_nuc"))
+        ref_sess.clear()
+        refine_target.enabled = True
+        btn_refine.text = _START
         img = _channel_stack_by_name(refine_image.value)
         if img is None:
             return show_error("Pick the image to threshold.")
-        f, lab = current_frame(), int(L.selected_label)
-        if lab <= 0:
-            return show_error("Select the label you painted with (label box or the layer's picker button).")
-        try:
-            keep, thr = refine_painted(np.asarray(L.data[f]), np.asarray(img[f]), lab)
-        except ValueError as exc:
-            return show_error(f"Refine: {exc}")
-        drop = (np.asarray(L.data[f]) == lab) & ~keep
+        now = np.asarray(L.data[f])
+        touched = [int(v) for v in np.unique(now[now != before]) if v > 0]
+        if not touched:
+            lbl_refine.value = f"Frame {f}: nothing was painted."
+            return
+        drop = np.zeros(now.shape, bool)
+        done, failed = [], []
+        for lab in touched:
+            try:
+                keep, thr = refine_painted(now, np.asarray(img[f]), lab)
+            except ValueError as exc:
+                failed.append(f"{lab} ({exc})")
+                continue
+            drop |= (now == lab) & ~keep
+            kind = "fixed" if (before == lab).any() else "new"
+            done.append(f"{lab} {kind}: {int(keep.sum())} px, Otsu {thr:.0f}")
         ys, xs = np.nonzero(drop)
-        if is_nuc:   # curator snapshot: one Ctrl+Z reverts mask AND table row
-            state.save_state(frames=[f], label=f"refine label {lab}")
+        if is_nuc:   # one curator snapshot: one Ctrl+Z reverts mask AND table
+            state.save_state(frames=[f], label=f"refine painted {touched}")
             state.mask[f][ys, xs] = 0
+            ops.sync_masks(state, [f], treatment_config, snapshot=False)
             labels_layer.refresh()
-        else:        # brush history of the cell layer: one Ctrl+Z reverts it
-            L.data_setitem((np.full(ys.shape, f), ys, xs), 0)
-        if is_nuc:
-            cen = analysis.centroid_of_label(state.mask[f], lab)
-            sel = (state.df[COL_FRAME] == f) & (state.df[COL_TRACK] == lab)
-            if cen is not None and sel.any():
-                state.df.loc[sel, [COL_X, COL_Y]] = list(cen)
-            elif cen is not None:
-                show_info(f"Label {lab} has no row in frame {f}: press Sync (y).")
             update_visuals()
-        audit.record("refine_painted", ids=[lab],
+        elif ys.size:   # brush history of the cell layer: one Ctrl+Z reverts it
+            L.data_setitem((np.full(ys.shape, f), ys, xs), 0)
+        audit.record("refine_painted", ids=touched,
                      detail=f"{refine_target.value}, frame {f}, image "
-                            f"{refine_image.value}, otsu={thr:.1f}, "
-                            f"kept {int(keep.sum())} px, dropped {len(ys)} px")
-        lbl_refine.value = (f"Label {lab}, frame {f}: kept {int(keep.sum())} px, "
-                            f"dropped {len(ys)} (Otsu {thr:.0f}).")
+                            f"{refine_image.value}; " + "; ".join(done + failed))
+        lbl_refine.value = (f"Frame {f}: " + "; ".join(done)
+                            + (f". Not refined: {', '.join(failed)}" if failed else ""))
 
     def _paired_cell_mask():
         """Whole-cell stack relabelled to track_id (None when no mask loaded)."""
@@ -1707,15 +1750,13 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         if not ok or not name:
             return
         L = _layer_by_name(name)
-        choice = QMessageBox.question(
-            None, "Raw source",
-            "Select a FOLDER of individual raw TIF frames?\n"
-            "(No = select a single raw TIF stack file)",
-            QMessageBox.Yes | QMessageBox.No)
-        if choice == QMessageBox.Yes:
+        choice = ask_stack_or_folder("Raw source", "raw (unprocessed) source")
+        if choice is None:
+            return
+        if choice == "folder":
             path = QFileDialog.getExistingDirectory(
                 None, "Select RAW frames folder (unprocessed)", work_dir)
-        else:
+        elif choice == "stack":
             path, _ = QFileDialog.getOpenFileName(
                 None, "Select RAW TIF stack (unprocessed)", work_dir,
                 "TIFF (*.tif *.tiff)")
@@ -2418,7 +2459,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                  [btn_add_cell, lbl_cell, cell_min_frac, btn_pair_review],
                  collapsed=True),
         _section("REFINE PAINTED CELL (CloMA-style)",
-                 [refine_target, refine_image, btn_refine, lbl_refine],
+                 [refine_target, refine_image, btn_refine, btn_new_cell, lbl_refine],
                  collapsed=True),
         _section("DIAGNOSTICS & EXPORT",
                  [btn_diagnose, btn_triage, btn_relink, gap_method, btn_fill_gaps,

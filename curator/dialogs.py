@@ -10,12 +10,23 @@ from __future__ import annotations
 from qtpy.QtWidgets import (
     QDialog, QComboBox, QFormLayout, QDialogButtonBox, QRadioButton,
     QSpinBox, QVBoxLayout, QGroupBox, QButtonGroup, QLabel,
-    QGridLayout, QLineEdit, QCheckBox,
+    QGridLayout, QLineEdit, QCheckBox, QMessageBox,
 )
 
 from . import config
 from .config import COL_TRACK, COL_FRAME, COL_X, COL_Y, COLUMN_CANDIDATES, TREAT_TREATED, TREAT_CONTROL
 from . import io_adapters
+
+
+def ask_stack_or_folder(title, what):
+    """'stack', 'folder', or None when the box is closed (= cancel)."""
+    box = QMessageBox(QMessageBox.Question, title,
+                      f"Is the {what} a single TIF stack file or a folder of TIF frames?")
+    b_stack = box.addButton("Stack", QMessageBox.AcceptRole)
+    b_folder = box.addButton("Folder", QMessageBox.AcceptRole)
+    box.addButton(QMessageBox.Cancel)
+    box.exec_()
+    return {b_stack: "stack", b_folder: "folder"}.get(box.clickedButton())
 
 
 class ColumnMappingDialog(QDialog):

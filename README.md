@@ -77,9 +77,10 @@ validate that accepted batch with a random sample and an empirical error rate.
   cells), and the Cellular Irregularity Index (CII, CellMorph) of every paired
   cell goes to the table. With an ERK-KTR channel, the cytoplasm can also be
   measured as cell minus nucleus, next to the classic ring.
-- **Assisted refine** of a badly segmented cell, after CloMA: paint a thick label
-  over it and the tool keeps only the painted pixels brighter than an Otsu
-  threshold computed inside the paint.
+- **Assisted refine** after CloMA: open a painting session, paint thick over
+  badly segmented cells (with their own ID) and over cells nobody segmented
+  (with a fresh ID), then finish. Only the painted cells are refined: each keeps
+  the pixels brighter than an Otsu threshold computed inside its own paint.
 - Statistics: lifetime, migration, motility, area, growth, outcomes, divisions,
   MSD, a temporal-gradient boxplot, per-cell trajectory plots and a custom plot.
 - Video export (single cell or full screen) and a per-track CSV summary.
@@ -180,7 +181,7 @@ pip show napari-TRACE
 Every launch also prints one line naming the versions actually in use:
 
 ```text
-napari-TRACE 0.8.1 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
+napari-TRACE 0.9.0 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
 ```
 
 Keep that line with your results. Shape and texture features are computed
@@ -357,8 +358,9 @@ column (`parent_id`, `mother_id`, ...), it is detected and preserved.
 2. **File discovery.** The tool tries to find the CSV (names containing
    "track"), the mask (names containing "mask"/"label"/"seg") and the image (the
    remaining `.tif`). Anything it cannot resolve is requested through a dialog;
-   for mask and image it asks whether the source is a folder of frames or a
-   single stack.
+   for mask and image it asks whether the source is a **Stack** (one TIF file)
+   or a **Folder** of per-frame TIFs. The same Stack / Folder question appears
+   when adding a channel, a whole-cell mask or a raw source.
 3. **Column mapping** (CSV only). The "Map CSV columns" dialog asks which of your
    columns are Track ID, Frame, X and Y, pre-filled with guesses from common
    names. CTC `.txt` files skip this step.
@@ -480,8 +482,11 @@ the shortcut is discoverable from the panel.
 
 The shortcuts are registered with `overwrite=True`, so they always fire even when
 napari binds the same key. The **manual-painting keys are deliberately left to
-napari**: the number row (Labels layer modes), `m` (new label) and the brush keys
-keep their napari meaning, so painting masks by hand is unaffected.
+napari**: the number row (Labels layer modes) and the brush keys keep their
+napari meaning, so painting masks by hand is unaffected. The one change is `m`
+(new label) on the nucleus layer: it gives the next unused track ID from the
+curator's pool instead of napari's "largest label + 1", which would land in the
+quarantine range once quarantined IDs exist.
 
 | Key | Action |
 |---|---|
@@ -723,14 +728,30 @@ mode of CloMA (labsinal/CloMA).
    box selects it and turns on napari's *preserve labels*, so a thick brush
    paints only over background and does not eat the neighbours (tick it in the
    layer controls if you keep the default layer).
-2. Paint thick over the badly segmented cell with its own label (set it with
-   the picker button in the layer controls or the label box; the `l` key is
-   the curator's Link shortcut, not napari's picker).
-   Catch some background around it: the threshold needs both classes.
-3. **Refine painted label (this frame)** computes Otsu on the painted pixels
-   only, keeps those above it, fills holes and keeps the largest connected
-   piece. The rest of the paint goes back to background. On the nucleus mask the
-   cell's centroid in the table is updated too; one Ctrl+Z reverts the refine.
+2. **Start painting session (this frame)** remembers the frame as it is now and
+   switches the layer to paint mode. On the nucleus mask, if you Shift+clicked a
+   cell before starting, the brush already carries its ID.
+3. Paint as many cells as you want in that frame:
+   - a **badly segmented cell**: paint thick over it with its own ID (set it with
+     the picker button in the layer controls or the label box; the `l` key is
+     the curator's Link shortcut, not napari's picker). It keeps its ID.
+   - a **cell nobody segmented**: press **New cell ID (unused)** (or `m` on the
+     nucleus layer) and paint it. On the nucleus mask the ID comes from the
+     curator's pool, so it was never used by any track.
+
+   Catch some background around each cell: the threshold needs both classes.
+4. **Finish: refine the painted cells** compares the frame with the copy taken
+   at Start and refines only the labels whose pixels changed. For each one it
+   computes Otsu on that label's pixels only, keeps those above it, fills holes
+   and keeps the largest connected piece; the rest of its paint goes back to
+   background. Cells you did not touch are not changed. On the nucleus mask the
+   frame is then synced with the table (centroids updated, new cells get a row).
+   The panel lists each label as *fixed* or *new*, and any label that could not
+   be refined (for example a flat paint) with the reason. One Ctrl+Z reverts the
+   refine and the sync; further Ctrl+Z undo the brush strokes.
+
+Painting done in other frames during a session is kept but not refined: run one
+session per frame.
 
 It assumes the object is brighter than its surroundings (fluorescence); on
 phase contrast or bright field it is not expected to work.
