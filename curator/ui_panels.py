@@ -206,6 +206,35 @@ class DiagnosticsDialog(QDialog):
             self.jump_cb(frame, tid)
 
 
+class CellPairingDialog(QDialog):
+    """Navigable list of nucleus <-> whole-cell pairing problems.
+
+    ``items`` are (frame, nucleus_id, cell_label, text); double-click jumps to
+    the frame and selects both labels. Non-modal, so the user can paint the
+    whole-cell layer while the list stays open.
+    """
+
+    def __init__(self, header, items, pick_cb, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Nucleus <-> cell pairing review")
+        self.resize(620, 460)
+        layout = QVBoxLayout(self)
+        lbl = QLabel(header)
+        lbl.setWordWrap(True)
+        layout.addWidget(lbl)
+        self.lst = QListWidget()
+        for frame, nid, cid, text in items:
+            it = QListWidgetItem(text)
+            it.setData(Qt.UserRole, (frame, nid, cid))
+            self.lst.addItem(it)
+        self.lst.itemDoubleClicked.connect(
+            lambda item: pick_cb(*item.data(Qt.UserRole)))
+        layout.addWidget(self.lst)
+        btn_close = QPushButton("Close")
+        btn_close.clicked.connect(self.accept)
+        layout.addWidget(btn_close)
+
+
 class RelinkDialog(QDialog):
     """Review assisted gap-relink suggestions and approve them one by one."""
 

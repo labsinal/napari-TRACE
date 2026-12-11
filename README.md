@@ -170,7 +170,7 @@ pip show napari-TRACE
 Every launch also prints one line naming the versions actually in use:
 
 ```text
-napari-TRACE 0.7.0 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
+napari-TRACE 0.8.0 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
 ```
 
 Keep that line with your results. Shape and texture features are computed
@@ -752,11 +752,13 @@ centroid) that follows [A] with its mask highlighted. Requires `imageio`.
 **Export presentation (screen).** Records an `.mp4` of the whole napari screen,
 frame by frame, exactly as displayed. Requires `imageio`.
 
-**SAVE ALL (backup + atomic).** The final step. It runs a pre-save quality filter
-(detects anomalous tracks and asks whether to remove and save clean, ignore and
-save with errors, or cancel), checks for duplicate IDs (same cell twice in one
-frame) and refuses to save if any exist, backs up the current files to
-`backups/<timestamp>/`, writes atomically (temp file + rename), recomputes border
+**SAVE ALL (atomic).** The final step. It runs a pre-save quality filter
+(detects anomalous tracks and asks whether to quarantine and save clean -- the
+rows leave the table, the masks are kept under quarantine IDs and can be brought
+back with "Rescue orphan masks" -- ignore and save with errors, or cancel),
+checks for duplicate IDs (same cell twice in one frame) and refuses to save if
+any exist, backs up the current files to `backups/<timestamp>/` (unless "Keep a
+backup of the previous files on save" is unticked), writes atomically (temp file + rename), recomputes border
 contact and area against the final mask, and reloads from disk. It overwrites the
 CSV and mask inside the `_curated` working folder — never your originals.
 

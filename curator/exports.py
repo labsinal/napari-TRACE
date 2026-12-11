@@ -82,8 +82,11 @@ def subset_tracks(df, track_ids):
 # ---------------------------------------------------------------------------
 def features_table(df, mask, pixel_size=1.0, frame_interval=1.0,
                    channels=None, ring_opts=None, texture=True,
-                   extra_tables=None, time_table=None):
+                   extra_tables=None, time_table=None, cell_mask=None):
     """One row per (track, frame): morphometry + per-step migration.
+
+    ``cell_mask`` (whole-cell labels == track_id) adds the cell-minus-nucleus
+    cytoplasm columns next to the ring ones (see fluorescence.measure_intensity).
 
     ``time_table`` (see :mod:`curator.timeaxis`) supplies the real acquisition
     time per frame. When given, ``speed`` is divided by the ACTUAL hours between
@@ -158,7 +161,8 @@ def features_table(df, mask, pixel_size=1.0, frame_interval=1.0,
                                                dilation=dil, gap=gap,
                                                background_mode=bg_mode,
                                                use_ellipse=use_ellipse,
-                                               neighbor_gap=ngap)
+                                               neighbor_gap=ngap,
+                                               cell_mask=cell_mask)
         if not inten.empty:
             inten = inten.rename(columns={"track_id": COL_TRACK, "frame": COL_FRAME})
             out = out.merge(inten, on=[COL_TRACK, COL_FRAME], how="left")
@@ -344,7 +348,7 @@ def _atomic_csv(frame, path):
 def write_all(work_dir, df, mask, reviewed_roots, validated_cells, base_name,
               window=7, pixel_size=1.0, frame_interval=1.0,
               channels=None, ring_opts=None, extra_tables=None,
-              time_table=None, provenance=None):
+              time_table=None, provenance=None, cell_mask=None):
     """Write every derived table (full + validated) into ``work_dir/exports``.
 
     Returns a dict of {key: path} for the files written and the count of
@@ -363,7 +367,8 @@ def write_all(work_dir, df, mask, reviewed_roots, validated_cells, base_name,
 
     features = features_table(df, mask, pixel_size, frame_interval,
                               channels=channels, ring_opts=ring_opts,
-                              extra_tables=extra_tables, time_table=time_table)
+                              extra_tables=extra_tables, time_table=time_table,
+                              cell_mask=cell_mask)
     windows = windows_table(df, mask, window, pixel_size, frame_interval,
                             time_table=time_table)
     summary = analysis.compute_track_summary(df, mask, pixel_size, frame_interval)

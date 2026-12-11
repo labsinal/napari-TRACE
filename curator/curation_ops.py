@@ -22,6 +22,7 @@ from . import config
 from .config import (
     COL_TRACK, COL_FRAME, COL_X, COL_Y, COL_OUTCOME, COL_PARENT, COL_CLABEL,
     COL_TREATMENT, OUTCOME_MITOSIS, OUTCOME_UNKNOWN, TREAT_CONTROL,
+    is_quarantined_id,
 )
 from . import analysis
 from . import lineage
@@ -415,6 +416,9 @@ def sync_masks(state, frames, treatment_config):
     for f in frames:
         plane = state.mask[f]
         cents = analysis.centroids_for_frame(plane)        # {id: (x, y)}
+        # Quarantined masks (e.g. from "Quarantine and save clean") stay out of
+        # the table until relabelled to a normal ID.
+        cents = {k: v for k, v in cents.items() if not is_quarantined_id(k)}
         ids_on_screen = set(cents.keys())
         csv_ids = set(df[df[COL_FRAME] == f][COL_TRACK].tolist())
 

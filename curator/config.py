@@ -142,6 +142,9 @@ LAYER_MASK = "cell_mask"
 LAYER_TRACKS = "tracks"
 LAYER_IDS = "ids"
 LAYER_XRAY = "xray_view"
+# Whole-cell (cytoplasm) mask. NOT "cell_mask": that name is LAYER_MASK, the
+# NUCLEUS labels layer, kept for backward compatibility.
+LAYER_CELL = "whole_cell_mask"
 
 
 # ---------------------------------------------------------------------------

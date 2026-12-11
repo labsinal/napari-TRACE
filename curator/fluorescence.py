@@ -214,8 +214,17 @@ def measure_intensity(channel_stack, mask, channel_name="ch",
                       background_mode="non_cell_median", use_ellipse=False,
                       neighbor_gap=NEIGHBOR_GAP_DEFAULT,
                       background_dilate=BACKGROUND_DILATE_DEFAULT,
-                      on_warning=None):
+                      on_warning=None, cell_mask=None):
     """Per (frame, track_id) intensity in nucleus/ring/cell + C/N and N/C ratios.
+
+    ``cell_mask`` (T x H x W, whole-cell labels where paired cells carry their
+    nucleus' track_id -- see curator.cells.relabel_cells) adds a SECOND cytoplasm
+    estimate next to the ring, never replacing it: compartment ``cytocell`` =
+    that cell minus every nucleus, with columns <name>_cytocell_<stat>,
+    <name>_cn_ratio_cellmask and <name>_cn_ratio_cellmask_mean. Ring and mask
+    measure different things (a thin perinuclear band vs the whole cytoplasm),
+    so a C/N computed on one is not interchangeable with the other: compare
+    both before adopting either (protocol rule 3).
 
     Columns: frame, track_id, <name>_<comp>_<stat> for comp in nuc/ring/cell and
     stat in mean/median/sum/min/max/std/p90/px, plus <name>_cn_ratio,
@@ -255,6 +264,10 @@ def measure_intensity(channel_stack, mask, channel_name="ch",
             cols.append(f"{channel_name}_{c}_{s}")
     cols += [f"{channel_name}_cn_ratio", f"{channel_name}_cn_ratio_mean",
             f"{channel_name}_nc_ratio", f"{channel_name}_nc_ratio_mean"]
+    if cell_mask is not None:
+        cols += [f"{channel_name}_cytocell_{s}" for s in _STATS]
+        cols += [f"{channel_name}_cn_ratio_cellmask",
+                 f"{channel_name}_cn_ratio_cellmask_mean"]
     if channel_stack is None or mask is None:
         return pd.DataFrame(columns=cols)
 
@@ -298,6 +311,13 @@ def measure_intensity(channel_stack, mask, channel_name="ch",
             rec[f"{channel_name}_cn_ratio_mean"] = _ratio(ring_mean, nuc_mean)
             rec[f"{channel_name}_nc_ratio"] = _ratio(nuc_med, ring_med)
             rec[f"{channel_name}_nc_ratio_mean"] = _ratio(nuc_mean, ring_mean)
+            if cell_mask is not None:
+                cyto = (np.asarray(cell_mask[f]) == int(tid)) & (lab == 0)
+                st = _compartment_stats(ch[cyto])
+                for s in _STATS:
+                    rec[f"{channel_name}_cytocell_{s}"] = st[s]
+                rec[f"{channel_name}_cn_ratio_cellmask"] = _ratio(st["median"], nuc_med)
+                rec[f"{channel_name}_cn_ratio_cellmask_mean"] = _ratio(st["mean"], nuc_mean)
             rows.append(rec)
     if crowded and on_warning:
         on_warning(f"Background: less than 2% of the field was free of cells in "

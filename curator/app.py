@@ -266,8 +266,12 @@ def main():
 
     channel_paths = list(args.channel or [])
     if not channel_paths:
+        # The whole-cell mask is a label image, not fluorescence; its file name
+        # can contain a channel token (C1_1..., _ch...), so exclude it by path.
+        cell_file = (data_io.read_meta(work_dir).get("cell_mask") or {}).get("file")
+        cell_path = os.path.join(work_dir, cell_file) if cell_file else None
         channel_paths = channels_mod.discover_channel_sources(
-            work_dir, used_paths=(csv_path, mask_path, image_path))
+            work_dir, used_paths=(csv_path, mask_path, image_path, cell_path))
         if channel_paths:
             print(f"Auto-discovered {len(channel_paths)} extra channel(s): "
                   + ", ".join(os.path.basename(p) for p in channel_paths))

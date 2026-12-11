@@ -344,12 +344,11 @@ def atomic_write_tif(array, path):
     os.replace(tmp, path)
 
 
-def save_session(df, mask, csv_path, mask_path, work_dir):
-    """Backup the current files, then atomically write the new CSV and TIF.
-
-    Returns the backup directory used.
+def save_session(df, mask, csv_path, mask_path, work_dir, backup=True):
+    """Backup the current files (unless ``backup`` is False), then atomically
+    write the new CSV and TIF. Returns the backup directory used, or None.
     """
-    bdir = backup_files([csv_path, mask_path], work_dir) if work_dir else None
+    bdir = backup_files([csv_path, mask_path], work_dir) if (work_dir and backup) else None
     atomic_write_csv(df, csv_path)
     atomic_write_tif(mask.astype(np.uint32), mask_path)
     return bdir

@@ -38,19 +38,15 @@ def centroids_for_frame(mask_plane: np.ndarray) -> dict[int, tuple[float, float]
     nz = flat > 0
     if not nz.any():
         return {}
-    ids = flat[nz]
     ys, xs = np.divmod(np.flatnonzero(nz), mask_plane.shape[1])
-    maxid = int(ids.max())
-    counts = np.bincount(ids, minlength=maxid + 1).astype(float)
-    sum_x = np.bincount(ids, weights=xs.astype(float), minlength=maxid + 1)
-    sum_y = np.bincount(ids, weights=ys.astype(float), minlength=maxid + 1)
-    out = {}
-    present = np.flatnonzero(counts > 0)
-    for i in present:
-        if i == 0:
-            continue
-        out[int(i)] = (float(sum_x[i] / counts[i]), float(sum_y[i] / counts[i]))
-    return out
+    # bincount over the COMPACTED ids: a quarantine label (>= 1e9) must not make
+    # it allocate a 1e9-long array (~24 GB for the three sums).
+    uniq, inv = np.unique(flat[nz], return_inverse=True)
+    counts = np.bincount(inv).astype(float)
+    sum_x = np.bincount(inv, weights=xs.astype(float))
+    sum_y = np.bincount(inv, weights=ys.astype(float))
+    return {int(u): (float(sx / c), float(sy / c))
+            for u, c, sx, sy in zip(uniq, counts, sum_x, sum_y)}
 
 
 def centroid_of_label(mask_plane: np.ndarray, label_id: int):
@@ -786,9 +782,15 @@ def auto_flag_border_exits(df, mask=None, tail=5, min_tail=3,
 # Nuclear morphometry (NII and its components, after Filippi-Chiela et al. 2012)
 # ---------------------------------------------------------------------------
 NMA_COLS = ["aspect", "area_box", "radius_ratio", "roundness", "nii"]
+# Variants of the same index with the two known measurement biases removed. Kept
+# NEXT TO the originals (never replacing them), so every NII already on record
+# stays reproducible. See nma_descriptors for what each one fixes.
+NMA_VARIANT_COLS = ["perimeter_crofton", "roundness_crofton", "area_box_rot",
+                    "nii_crofton", "nii_rot", "nii_rot_crofton"]
 _SHAPE_COLS = ["eccentricity", "solidity", "orientation",
                "axis_major_length", "axis_minor_length"]
-MORPHOMETRY_COLS = ["area_px", "perimeter", "circularity"] + NMA_COLS + _SHAPE_COLS
+MORPHOMETRY_COLS = (["area_px", "perimeter", "circularity"] + NMA_COLS
+                    + NMA_VARIANT_COLS + _SHAPE_COLS)
 
 
 def _radius_ratio(region):
@@ -815,6 +817,98 @@ def _radius_ratio(region):
         return np.nan
     rmin = float(d.min())
     return float(d.max() / rmin) if rmin > 0 else np.nan
+
+
+def _min_area_rect_area(region):
+    """Area of the smallest ROTATED rectangle holding the region's pixels.
+
+    Built on the pixel CORNERS (not centres), so an axis-aligned rectangle gives
+    exactly the same area as the axis-aligned bounding box used by area_box.
+    Rotating calipers over the convex hull: the optimal rectangle has one side
+    collinear with a hull edge.
+    """
+    from scipy import ndimage as ndi
+    from scipy.spatial import ConvexHull
+    im = region.image          # only boundary pixels can be hull vertices
+    edge = im & ~ndi.binary_erosion(im, border_value=0)
+    rc = np.argwhere(edge).astype(float)
+    try:   # OpenCV (optional extra) is ~50x faster than two qhull calls
+        import cv2
+        corners = np.concatenate([rc, rc + [1, 0], rc + [0, 1], rc + [1, 1]])
+        w, h = cv2.minAreaRect(corners[:, ::-1].astype(np.float32))[1]
+        return float(w * h)
+    except ImportError:
+        pass
+    try:   # hull(pixels + unit square) = hull(hull vertices + unit square)
+        rc = rc[ConvexHull(rc).vertices]
+    except Exception:
+        pass
+    pts = np.concatenate([rc, rc + [1, 0], rc + [0, 1], rc + [1, 1]])
+    try:
+        hull = pts[ConvexHull(pts).vertices]
+    except Exception:          # degenerate (a line of pixels)
+        return float((np.ptp(pts[:, 0])) * (np.ptp(pts[:, 1])))
+    edges = np.diff(np.vstack([hull, hull[:1]]), axis=0)
+    ang = np.unique(np.round(np.arctan2(edges[:, 0], edges[:, 1]) % (np.pi / 2), 9))
+    c, s = np.cos(ang)[:, None], np.sin(ang)[:, None]          # one row per angle
+    x = hull[:, 1] * c + hull[:, 0] * s
+    y = -hull[:, 1] * s + hull[:, 0] * c
+    return float((np.ptp(x, axis=1) * np.ptp(y, axis=1)).min())
+
+
+def nma_descriptors(r):
+    """The NMA shape descriptors of one regionprops region (Image-Pro conventions).
+
+    Shared by the NII (nuclei, nuclear_morphometry) and the CII (whole cells,
+    curator.cells): both are ``aspect - area_box + radius_ratio + roundness``,
+    so the formula lives in one place. Returns a dict with area_px, perimeter,
+    circularity, aspect, area_box, radius_ratio, roundness, nii, plus the
+    NMA_VARIANT_COLS.
+
+    Two measured biases of the original columns, and the variants that remove them:
+      * ``perimeter`` (scikit-image, 4-connectivity) is biased by shape: on a
+        digital disc of radius 30 px it reads 197.8 vs 188.5 true (+4.9 %), on a
+        20 px square 76 vs 80 (-5 %). ``perimeter_crofton`` is within 1 % on
+        discs r >= 30 px (+5 % at r = 8). -> ``roundness_crofton``, ``nii_crofton``.
+        Which estimator Image-Pro used is not documented; neither variant is
+        validated against it.
+      * ``area_box`` uses the image-axis bounding box, so it drops when the object
+        turns diagonal without changing shape (C4_4 nuclei: r = -0.46 with
+        |sin 2*orientation|). ``area_box_rot`` uses the minimum rotated
+        rectangle. -> ``nii_rot``; both fixes together -> ``nii_rot_crofton``.
+    """
+    area = float(r.area)
+    perim = float(r.perimeter)
+    minr, minc, maxr, maxc = r.bbox
+    box = float((maxr - minr) * (maxc - minc))
+    major = float(r.axis_major_length)
+    minor = float(r.axis_minor_length)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        circ = (4.0 * np.pi * area / perim ** 2) if perim > 0 else np.nan
+        aspect = (major / minor) if minor > 0 else np.nan
+        area_box = (area / box) if box > 0 else np.nan
+        roundness = (perim ** 2 / (4.0 * np.pi * area)) if area > 0 else np.nan
+    rr = _radius_ratio(r)
+
+    def _idx(box_term, round_term):
+        v = [aspect, box_term, rr, round_term]
+        return float(aspect - box_term + rr + round_term) if np.all(np.isfinite(v)) else np.nan
+
+    from skimage.measure import perimeter_crofton
+    p_cr = float(perimeter_crofton(r.image, 4))
+    rot = _min_area_rect_area(r)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        round_cr = (p_cr ** 2 / (4.0 * np.pi * area)) if area > 0 else np.nan
+        box_rot = (area / rot) if rot > 0 else np.nan
+    return {"area_px": area, "perimeter": perim, "circularity": float(circ),
+            "aspect": float(aspect), "area_box": float(area_box),
+            "radius_ratio": float(rr), "roundness": float(roundness),
+            "nii": _idx(area_box, roundness),
+            "perimeter_crofton": p_cr, "roundness_crofton": float(round_cr),
+            "area_box_rot": float(box_rot),
+            "nii_crofton": _idx(area_box, round_cr),
+            "nii_rot": _idx(box_rot, roundness),
+            "nii_rot_crofton": _idx(box_rot, round_cr)}
 
 
 def nuclear_morphometry(mask):
@@ -862,27 +956,9 @@ def nuclear_morphometry(mask):
         if not plane.any():
             continue
         for r in regionprops(plane):
-            area = float(r.area)
-            perim = float(r.perimeter)
-            minr, minc, maxr, maxc = r.bbox
-            box = float((maxr - minr) * (maxc - minc))
-            major = float(r.axis_major_length)
-            minor = float(r.axis_minor_length)
-            with np.errstate(divide="ignore", invalid="ignore"):
-                circ = (4.0 * np.pi * area / perim ** 2) if perim > 0 else np.nan
-                aspect = (major / minor) if minor > 0 else np.nan
-                area_box = (area / box) if box > 0 else np.nan
-                roundness = (perim ** 2 / (4.0 * np.pi * area)) if area > 0 else np.nan
-            rr = _radius_ratio(r)
-            nii = (aspect - area_box + rr + roundness
-                   if np.all(np.isfinite([aspect, area_box, rr, roundness]))
-                   else np.nan)
             rows.append({
                 "frame": int(f), "track_id": int(r.label),
-                "area_px": area, "perimeter": perim, "circularity": float(circ),
-                "aspect": float(aspect), "area_box": float(area_box),
-                "radius_ratio": float(rr), "roundness": float(roundness),
-                "nii": float(nii),
+                **nma_descriptors(r),
                 "eccentricity": float(r.eccentricity),
                 "solidity": float(r.solidity),
                 "orientation": float(r.orientation),

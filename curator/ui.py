@@ -37,12 +37,13 @@ from .config import (
     COL_TRACK, COL_FRAME, COL_X, COL_Y, COL_OUTCOME, COL_PARENT, COL_TREATMENT,
     OUTCOME_MITOSIS, OUTCOME_EXIT, OUTCOME_DEATH, OUTCOME_AMBIGUOUS,
     FILTER_ALL, FILTER_MITOSIS, FILTER_EXIT, FILTER_DEATH, FILTER_AMBIGUOUS,
-    LAYER_RAW, LAYER_MASK, LAYER_TRACKS, LAYER_IDS, LAYER_XRAY,
+    LAYER_RAW, LAYER_MASK, LAYER_TRACKS, LAYER_IDS, LAYER_XRAY, LAYER_CELL,
     MAX_ID_LABELS, MAX_TRACK_VERTICES, SHORT_TAIL_LENGTH,
     Thresholds,
 )
 from . import analysis, lineage, stats, curation_ops as ops, treatment as treat
 from . import fluorescence
+from . import cells as cells_mod
 from . import exports
 from .audit import AuditLog
 from .review import LineageReview
@@ -51,6 +52,7 @@ from .triage_review import TriageReview
 from .dialogs import TreatmentDialog
 from .tree_plot import lineage_tree_figure
 from .ui_panels import (DiagnosticsDialog, RelinkDialog, GapFillDialog,
+                        CellPairingDialog,
                         TriageDialog, SwapDialog,
                         LineageEditorDialog, CompareCellDialog)
 from .validation_dialog import ValidationDialog
@@ -99,6 +101,22 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             channel_layer_names.append(lyr.name)
         except Exception as exc:
             show_error(f"Could not add channel '{ch.name}': {exc}")
+    # Whole-cell (cytoplasm) mask: an untracked per-frame segmentation curated
+    # with napari's own brush/eraser/fill on its Labels layer. Pairing with the
+    # nuclei is recomputed from the two stacks when needed (curator.cells), never
+    # stored, so the nucleus curation ops never have to know this layer exists.
+    from . import data_io as _dio_cell
+    cell_mask = {"layer": None, "path": None}
+    _cell_meta = _dio_cell.read_meta(work_dir).get("cell_mask") or {}
+    if _cell_meta.get("file"):
+        _cp = os.path.join(work_dir, _cell_meta["file"])
+        if os.path.exists(_cp):
+            import tifffile as _tf_cell
+            cell_mask["layer"] = viewer.add_labels(
+                _tf_cell.imread(_cp).astype(np.uint32), name=LAYER_CELL, opacity=0.35)
+            cell_mask["path"] = _cp
+        else:
+            print(f"Recorded whole-cell mask missing, skipping: {_cp}")
     focus_active = {"on": False}
     # Lineage-focus view: like focus mode, but highlights the WHOLE family
     # (root ancestor + every descendant) of the selected cell. ``ids`` caches
@@ -186,7 +204,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     def _roi_layer_choices(widget=None):
         names = [ly.name for ly in viewer.layers
                  if ly.__class__.__name__ in ("Labels", "Shapes")
-                 and ly.name != LAYER_MASK]
+                 and ly.name not in (LAYER_MASK, LAYER_CELL)]
         return [_ROI_AUTO_FARCELL, _ROI_AUTO_MEDIAN, _ROI_AUTO_IMGMIN] + names
 
     def _background_mode_from_choice(name):
@@ -486,12 +504,55 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     except Exception:
         pass
 
-    def do_undo():
-        if not state.can_undo():
-            return show_info("Nothing to undo.")
-        label = state.undo()
-        update_visuals()
-        show_info(f"Undone: {label} (Ctrl+Z).")
+    # ONE Ctrl+Z for curator operations and brush edits, in the order they
+    # happened. napari resolves a key in the active layer's INSTANCE keymap,
+    # then the Labels CLASS keymap (its brush undo), then the viewer: with a mask
+    # layer selected the viewer's Ctrl+Z never fired, so a merge followed by
+    # Ctrl+Z was silently not undone. ``undo_order`` gets ``state`` on every
+    # curator snapshot and the layer on every napari paint/fill; Ctrl+Z, bound on
+    # the viewer AND on each mask layer's instance keymap, pops the latest.
+    # Brush redo (Ctrl+Shift+Z) is disabled on those layers: a redone paint
+    # would not be on the timeline.
+    from napari.utils.key_bindings import bind_key as _bind_key
+    undo_order = []
+    _snapshot = state.save_state
+
+    def _save_state_on_timeline(*a, **k):
+        _snapshot(*a, **k)
+        undo_order.append(state)
+    state.save_state = _save_state_on_timeline
+
+    def do_undo(*_):
+        while undo_order:
+            who = undo_order.pop()
+            if who is state:
+                if state.can_undo():          # older snapshots may have been capped
+                    label = state.undo()
+                    update_visuals()
+                    return show_info(f"Undone: {label} (Ctrl+Z).")
+            else:
+                who.undo()
+                return show_info(f"Undone: brush edit on '{who.name}' (Ctrl+Z).")
+        show_info("Nothing to undo.")
+
+    def _no_redo(*_):
+        show_info("Redo is off on mask layers; repaint instead.")
+
+    def _put_on_timeline(L):
+        L.events.paint.connect(lambda e, L=L: undo_order.append(L))
+        _bind_key(L.keymap, "Control-Z", do_undo, overwrite=True)
+        _bind_key(L.keymap, "Control-Shift-Z", _no_redo, overwrite=True)
+
+    def _reset_timeline():
+        """After a save/reload the arrays are new: old brush atoms are stale."""
+        undo_order.clear()
+        for L in (labels_layer, cell_mask["layer"]):
+            if L is not None:
+                L._reset_history()   # ponytail: private napari API (0.5.6)
+
+    _put_on_timeline(labels_layer)
+    if cell_mask["layer"] is not None:
+        _put_on_timeline(cell_mask["layer"])
 
     @viewer.bind_key("Control-Z")
     def _undo_key(viewer):
@@ -566,7 +627,8 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     btn_morph = PushButton(text="Detect segmentation errors (morphology)")
     btn_export_cell = PushButton(text="Export cell [A] video")
     btn_export_video = PushButton(text="Export presentation (screen)")
-    btn_save = PushButton(text="SAVE ALL (backup + atomic)  [Ctrl+S]")
+    btn_save = PushButton(text="SAVE ALL (atomic)  [Ctrl+S]")
+    save_backup_cb = CheckBox(text="Keep a backup of the previous files on save", value=True)
 
     # ---- setup ----
     @btn_treatment.clicked.connect
@@ -1128,7 +1190,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                         f"(short < {thresholds.min_valid_frames} frames, gaps, or "
                         f"jumps > {thresholds.max_jump_px:.0f}px).")
             msg.setInformativeText("What do you want to do with these tracks?")
-            b_clean = msg.addButton("Remove and save clean", QMessageBox.AcceptRole)
+            b_clean = msg.addButton("Quarantine and save clean", QMessageBox.AcceptRole)
             msg.addButton("Ignore and save with errors", QMessageBox.RejectRole)
             b_cancel = msg.addButton("Cancel save", QMessageBox.DestructiveRole)
             msg.exec_()
@@ -1136,11 +1198,22 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             if choice == b_cancel:
                 return show_info("Save cancelled.")
             if choice == b_clean:
+                # Quarantine instead of erasing: the rows leave the table (and
+                # every export, which skips quarantined IDs), but the mask pixels
+                # survive under a quarantine ID, so a wrongly flagged cell can be
+                # recovered with "Rescue orphan masks" (new ID per frame).
                 df_clean = df_clean[~df_clean[COL_TRACK].isin(flagged)]
+                moved = {}
                 for tid in flagged:
-                    state.mask[state.mask == tid] = 0
+                    hit = state.mask == tid
+                    if hit.any():
+                        moved[int(tid)] = qid = state.reserve_quarantine_id()
+                        state.mask[hit] = qid
                 labels_layer.refresh()
-                show_info(f"{len(flagged)} defective cells removed.")
+                audit.record("quarantine_on_save", ids=sorted(moved),
+                             detail=f"track -> quarantine id: {moved}")
+                show_info(f"{len(flagged)} defective tracks left the table; their "
+                          f"masks were kept under quarantine IDs (see audit log).")
 
         dup = df_clean[df_clean.duplicated(subset=[COL_FRAME, COL_TRACK], keep=False)]
         if not dup.empty:
@@ -1159,14 +1232,46 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         df_clean = analysis.annotate_border_contact(df_clean, state.mask)
         # Refresh the per (frame, track) mask area (pixels) against the final mask.
         df_clean = analysis.annotate_area(df_clean, state.mask)
+
+        # Whole-cell mask: re-pair against the final nucleus mask, relabel paired
+        # cells to their track_id, and carry pairing + CII into the curated CSV.
+        cell_tbl = cell_relab = None
+        cell_min = float(cell_min_frac.value)
+        if cell_mask["layer"] is not None:
+            try:
+                cell_arr = np.asarray(cell_mask["layer"].data)
+                cell_relab = cells_mod.relabel_cells(state.mask, cell_arr, cell_min)
+                cell_tbl = cells_mod.cell_table(state.mask, cell_arr, cell_min,
+                                                relabelled=cell_relab)
+            except Exception as exc:
+                return show_error(f"Save cancelled: whole-cell pairing failed: {exc}")
+            df_clean = df_clean.drop(columns=[c for c in cells_mod.CELL_COLS
+                                              if c in df_clean.columns])
+            df_clean = df_clean.merge(cell_tbl, on=[COL_TRACK, COL_FRAME], how="left")
         state.df = df_clean
 
         try:
-            bdir = data_io.save_session(state.df, state.mask, csv_path, mask_path, work_dir)
+            bdir = data_io.save_session(state.df, state.mask, csv_path, mask_path,
+                                        work_dir, backup=save_backup_cb.value)
         except Exception as exc:
             return show_error(f"Save failed (originals untouched): {exc}")
 
         audit.record("save", detail=f"backup={bdir}")
+
+        if cell_relab is not None:
+            try:
+                if save_backup_cb.value:
+                    data_io.backup_files([cell_mask["path"]], work_dir)
+                data_io.atomic_write_tif(cell_relab, cell_mask["path"])
+                cell_mask["layer"].data = cell_relab
+                meta = data_io.read_meta(work_dir)
+                meta.setdefault("cell_mask", {})["min_frac"] = cell_min
+                data_io.write_meta(work_dir, meta)
+                counts = cell_tbl["pair_status"].value_counts().to_dict()
+                audit.record("save_cell_mask",
+                             detail=f"min_frac={cell_min}, {counts}")
+            except Exception as exc:
+                show_error(f"CSV saved, but the whole-cell mask was not: {exc}")
 
         # Reload from disk to guarantee integrity and refresh the view.
         # IMPORTANT: the CSV we just wrote is ALREADY in the internal schema
@@ -1191,9 +1296,10 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         state.mask = tifffile.imread(mask_path).astype(np.uint32)
         labels_layer.data = state.mask
         state.clear_history()
+        _reset_timeline()
         update_visuals()
         viewer.dims.current_step = current
-        show_info(f"Saved. Backup at: {bdir}")
+        show_info(f"Saved. Backup at: {bdir}" if bdir else "Saved (no backup).")
 
         # Derived export tables (full + validated copies). Best-effort: the core
         # save already succeeded, so a failure here never loses curation work.
@@ -1232,6 +1338,14 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                                 else "assumed_interval"),
                 "time_folder": time_axis["source"],
             }
+            if cell_tbl is not None:
+                provenance["whole_cell_mask"] = {
+                    "file": cell_mask["path"],
+                    "pairing_min_nucleus_fraction": cell_min,
+                    "cii": "aspect - area_box + radius_ratio + roundness on the "
+                           "whole-cell mask (Quaiato de Oliveira et al. 2025, "
+                           "doi:10.1111/febs.70339); axis-aligned bounding box",
+                }
             res = exports.write_all(
                 work_dir, state.df, state.mask,
                 reviewed_roots=review.reviewed_roots(),
@@ -1241,8 +1355,10 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                 frame_interval=frame_interval_input.value,
                 channels=marked or None,
                 ring_opts=ring_opts,
-                extra_tables=list(extra_feature_tables) or None,
-                time_table=time_axis["table"], provenance=provenance)
+                extra_tables=(list(extra_feature_tables)
+                              + ([cell_tbl] if cell_tbl is not None else [])) or None,
+                time_table=time_axis["table"], provenance=provenance,
+                cell_mask=cell_relab)
             audit.record("export_tables",
                          detail=f"{len(res['files'])} tables, "
                                 f"{res['n_validated_tracks']} validated tracks -> {res['dir']}")
@@ -1357,6 +1473,191 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         show_info(f"Channel '{layer_obj.name}' added and saved to the working "
                   f"folder (reloads automatically next session).")
     btn_add_channel.clicked.connect(_add_channel)
+
+    # ---- whole-cell (cytoplasm) mask ----
+    lbl_cell = Label(value=("Whole-cell mask: " + os.path.basename(cell_mask["path"])
+                            if cell_mask["path"] else "Whole-cell mask: none loaded"))
+    btn_add_cell = PushButton(text="Add whole-cell (cytoplasm) mask...")
+    cell_min_frac = FloatSpinBox(label="Pairing: min nucleus fraction in cell:",
+                                 value=float(_cell_meta.get("min_frac", 0.5)),
+                                 min=0.05, max=1.0, step=0.05)
+    btn_pair_review = PushButton(text="Pair nuclei <-> cells and review")
+
+    @btn_add_cell.clicked.connect
+    def _add_cell_mask():
+        """Load an untracked whole-cell mask (stack file or frame folder) into
+        the working copy and record it in the meta so it reloads next session."""
+        import shutil
+        import tifffile
+        from . import io_adapters, channels as chmod, data_io as _dio
+        choice = QMessageBox.question(
+            None, "Whole-cell mask source",
+            "Select a folder of individual TIF mask frames?\n"
+            "(No = select a single TIF stack file)",
+            QMessageBox.Yes | QMessageBox.No)
+        if choice == QMessageBox.Yes:
+            path = QFileDialog.getExistingDirectory(
+                None, "Select whole-cell mask frames folder", work_dir)
+        else:
+            path, _ = QFileDialog.getOpenFileName(
+                None, "Select whole-cell mask TIF stack", work_dir, "TIFF (*.tif *.tiff)")
+        if not path:
+            return
+        n_mask = state.mask.shape[0]
+        base = os.path.splitext(os.path.basename(path.rstrip("/\\")))[0]
+        saved_file = base + "_wholecell_stack.tif"
+        dest = os.path.join(work_dir, saved_file)
+        try:
+            if os.path.isdir(path):
+                files = io_adapters.tif_files_in_folder(path)
+                if len(files) != n_mask:
+                    # Same trap as the raw channels: pair frames by NAME.
+                    ref_names, _ = _reference_frame_names()
+                    if not ref_names:
+                        return show_error(
+                            f"This folder has {len(files)} frames but the movie has "
+                            f"{n_mask}, and the mask's frame names are unknown. "
+                            f"Use 'Set time axis from frame folder...' first.")
+                    files, missing = chmod.match_frames_by_name(files, ref_names)
+                    if missing:
+                        return show_error(
+                            f"{len(missing)} mask frames have no whole-cell file "
+                            f"(e.g. {missing[0]}).")
+                arr = io_adapters.build_stack_from_files(files, dest)
+            else:
+                if os.path.abspath(path) != os.path.abspath(dest):
+                    shutil.copy2(path, dest)
+                arr = tifffile.imread(dest)
+        except Exception as exc:
+            return show_error(f"Could not load the whole-cell mask: {exc}")
+        arr = np.asarray(arr).astype(np.uint32)
+        if arr.shape != state.mask.shape:
+            return show_error(f"Whole-cell mask shape {arr.shape} does not match "
+                              f"the nucleus mask {state.mask.shape}.")
+        if cell_mask["layer"] is not None:
+            cell_mask["layer"].data = arr
+        else:
+            cell_mask["layer"] = viewer.add_labels(arr, name=LAYER_CELL, opacity=0.35)
+            _put_on_timeline(cell_mask["layer"])
+        cell_mask["path"] = dest
+        meta = _dio.read_meta(work_dir)
+        meta["cell_mask"] = {"file": saved_file, "source": path,
+                             "min_frac": float(cell_min_frac.value)}
+        _dio.write_meta(work_dir, meta)
+        lbl_cell.value = "Whole-cell mask: " + saved_file
+        audit.record("add_cell_mask", detail=f"{path} -> {saved_file}")
+        show_info("Whole-cell mask loaded. Paint/erase it on the "
+                  f"'{LAYER_CELL}' layer; press M for a new label to split a cell.")
+
+    # ---- refine a coarsely painted cell (CloMA-style assistant) ----
+    _REF_NUC, _REF_CELL = "Nucleus mask", "Whole-cell mask"
+    refine_target = ComboBox(label="Refine on:", choices=[_REF_NUC, _REF_CELL],
+                             value=_REF_NUC)
+    refine_image = ComboBox(label="Threshold image:", choices=_image_layer_choices,
+                            value=LAYER_RAW)
+    btn_refine = PushButton(text="Refine painted label (this frame)")
+    lbl_refine = Label(value="Paint thick over the cell with its label, then refine.")
+
+    @refine_target.changed.connect
+    def _on_refine_target(value=None):
+        # A thick brush must not eat the neighbours: paint over background only.
+        L = labels_layer if refine_target.value == _REF_NUC else cell_mask["layer"]
+        if L is not None:
+            L.preserve_labels = True
+            viewer.layers.selection.active = L
+
+    @btn_refine.clicked.connect
+    def _refine():
+        """Keep only the painted pixels above Otsu (computed inside the paint)."""
+        from .refine import refine_painted
+        is_nuc = refine_target.value == _REF_NUC
+        L = labels_layer if is_nuc else cell_mask["layer"]
+        if L is None:
+            return show_error("Load a whole-cell mask first.")
+        img = _channel_stack_by_name(refine_image.value)
+        if img is None:
+            return show_error("Pick the image to threshold.")
+        f, lab = current_frame(), int(L.selected_label)
+        if lab <= 0:
+            return show_error("Select the label you painted with (picker: L).")
+        try:
+            keep, thr = refine_painted(np.asarray(L.data[f]), np.asarray(img[f]), lab)
+        except ValueError as exc:
+            return show_error(f"Refine: {exc}")
+        drop = (np.asarray(L.data[f]) == lab) & ~keep
+        ys, xs = np.nonzero(drop)
+        if is_nuc:   # curator snapshot: one Ctrl+Z reverts mask AND table row
+            state.save_state(frames=[f], label=f"refine label {lab}")
+            state.mask[f][ys, xs] = 0
+            labels_layer.refresh()
+        else:        # brush history of the cell layer: one Ctrl+Z reverts it
+            L.data_setitem((np.full(ys.shape, f), ys, xs), 0)
+        if is_nuc:
+            cen = analysis.centroid_of_label(state.mask[f], lab)
+            sel = (state.df[COL_FRAME] == f) & (state.df[COL_TRACK] == lab)
+            if cen is not None and sel.any():
+                state.df.loc[sel, [COL_X, COL_Y]] = list(cen)
+            elif cen is not None:
+                show_info(f"Label {lab} has no row in frame {f}: press Sync (y).")
+            update_visuals()
+        audit.record("refine_painted", ids=[lab],
+                     detail=f"{refine_target.value}, frame {f}, image "
+                            f"{refine_image.value}, otsu={thr:.1f}, "
+                            f"kept {int(keep.sum())} px, dropped {len(ys)} px")
+        lbl_refine.value = (f"Label {lab}, frame {f}: kept {int(keep.sum())} px, "
+                            f"dropped {len(ys)} (Otsu {thr:.0f}).")
+
+    def _paired_cell_mask():
+        """Whole-cell stack relabelled to track_id (None when no mask loaded)."""
+        if cell_mask["layer"] is None:
+            return None
+        return cells_mod.relabel_cells(state.mask, np.asarray(cell_mask["layer"].data),
+                                       float(cell_min_frac.value))
+
+    def _pick_pairing(frame, nid, cid):
+        jump_to(frame, nid if nid else None)
+        if cid and cell_mask["layer"] is not None:
+            cell_mask["layer"].selected_label = int(cid)
+
+    @btn_pair_review.clicked.connect
+    def _pair_review():
+        L = cell_mask["layer"]
+        if L is None:
+            return show_error("Load a whole-cell mask first.")
+        mf = float(cell_min_frac.value)
+        pairs, orphans = cells_mod.pair_stack(state.mask, np.asarray(L.data), mf)
+        frac = cells_mod.paired_fraction_per_frame(pairs)
+        items = []
+        conf = pairs[pairs["pair_status"] == cells_mod.CONFLICT]
+        for (f, c), g in conf.groupby(["frame", "cell_label"]):
+            ids = [int(t) for t in g["track_id"]]
+            near = cells_mod.near_division(state.df, ids, f)
+            items.append((int(f), ids[0], int(c),
+                          f"frame {f}: CONFLICT - cell {c} holds nuclei {ids}"
+                          + ("  (near a division)" if near else "")))
+        for r in pairs[pairs["pair_status"] == cells_mod.UNPAIRED].itertuples():
+            items.append((int(r.frame), int(r.track_id), 0,
+                          f"frame {r.frame}: nucleus {r.track_id} has no cell"))
+        for r in orphans.itertuples():
+            items.append((int(r.frame), 0, int(r.cell_label),
+                          f"frame {r.frame}: cell {r.cell_label} has no nucleus"))
+        items.sort(key=lambda t: t[0])
+        n = pairs["pair_status"].value_counts().to_dict()
+        worst = (f"lowest frame {int(frac.idxmin())} ({frac.min():.0%}), "
+                 f"median {frac.median():.0%}" if len(frac) else "-")
+        header = (f"min nucleus fraction = {mf:g}.  Paired {n.get('paired', 0)}, "
+                  f"conflict {n.get('conflict', 0)}, unpaired {n.get('unpaired', 0)}, "
+                  f"orphan cells {len(orphans)}.\nNuclei paired per frame: {worst}. "
+                  f"A whole-frame drop means the masks are misaligned, not biology.\n"
+                  f"Double-click to jump. Split a cell by painting a new label (M).")
+        lbl_cell.value = (f"Whole-cell: {n.get('paired', 0)} paired, "
+                          f"{n.get('conflict', 0)} conflict, "
+                          f"{n.get('unpaired', 0)} unpaired")
+        dlg = CellPairingDialog(header, items, _pick_pairing)
+        open_dialogs["cell_pairing"] = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
     def _refresh_measure_labels():
         names = [n for n in (cyto_channel.value, nuc_channel.value) if n]
@@ -1606,12 +1907,15 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             background_roi=_roi_from_layer(bg_roi_layer.value),
             background_mode=_background_mode_from_choice(bg_roi_layer.value),
             use_ellipse=use_ellipse_cb.value,
-            neighbor_gap=int(neighbor_gap.value), on_warning=show_error)
+            neighbor_gap=int(neighbor_gap.value), on_warning=show_error,
+            cell_mask=_paired_cell_mask())
         if df.empty:
             return show_error("No cells measured.")
         col = f"{name}_cn_ratio"
         ratio_cols = [f"{name}_cn_ratio", f"{name}_cn_ratio_mean",
                      f"{name}_nc_ratio", f"{name}_nc_ratio_mean"]
+        ratio_cols += [c for c in (f"{name}_cn_ratio_cellmask",
+                                   f"{name}_cn_ratio_cellmask_mean") if c in df]
         keep = df[["track_id", "frame"] + ratio_cols]
         extra_feature_tables.append(keep)
         import os
@@ -2110,9 +2414,15 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                  [btn_link_parent, btn_lineage_editor,
                   btn_cut_ghosts, btn_tree_plot, tree_max_families,
                   tree_include_singles, btn_validate]),
+        _section("WHOLE-CELL MASK (cytoplasm)",
+                 [btn_add_cell, lbl_cell, cell_min_frac, btn_pair_review],
+                 collapsed=True),
+        _section("REFINE PAINTED CELL (CloMA-style)",
+                 [refine_target, refine_image, btn_refine, lbl_refine],
+                 collapsed=True),
         _section("DIAGNOSTICS & EXPORT",
                  [btn_diagnose, btn_triage, btn_relink, gap_method, btn_fill_gaps,
-                  btn_swaps, btn_morph, btn_export_cell, btn_export_video, btn_save],
+                  btn_swaps, btn_morph, btn_export_cell, btn_export_video, save_backup_cb, btn_save],
                  collapsed=True),
     ]
     curation_host = QWidget()
