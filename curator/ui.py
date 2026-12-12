@@ -2458,7 +2458,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         _section("WHOLE-CELL MASK (cytoplasm)",
                  [btn_add_cell, lbl_cell, cell_min_frac, btn_pair_review],
                  collapsed=True),
-        _section("REFINE PAINTED CELL (CloMA-style)",
+        _section("REFINE PAINTED CELL",
                  [refine_target, refine_image, btn_refine, btn_new_cell, lbl_refine],
                  collapsed=True),
         _section("DIAGNOSTICS & EXPORT",
@@ -2519,15 +2519,26 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         _slay.addWidget(box)
     _slay.addStretch(1)
 
-    curation_scroll = QScrollArea()
-    curation_scroll.setWidgetResizable(True)
-    curation_scroll.setWidget(curation_host)
-    curation_scroll.setMinimumWidth(380)
+    def _scroll(host):
+        # Status labels and long channel names used to widen the column past the
+        # dock (sideways scrollbar, clipped buttons): wrap labels, let combos
+        # shrink, and scroll vertically only.
+        from qtpy.QtCore import Qt
+        from qtpy.QtWidgets import QLabel, QComboBox
+        for lab in host.findChildren(QLabel):
+            lab.setWordWrap(True)
+        for cb in host.findChildren(QComboBox):
+            cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            cb.setMinimumContentsLength(8)
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        sc.setWidget(host)
+        sc.setMinimumWidth(380)
+        return sc
 
-    stats_scroll = QScrollArea()
-    stats_scroll.setWidgetResizable(True)
-    stats_scroll.setWidget(stats_host)
-    stats_scroll.setMinimumWidth(380)
+    curation_scroll = _scroll(curation_host)
+    stats_scroll = _scroll(stats_host)
 
     viewer.window.add_dock_widget(curation_scroll, name="Curation tools", area="right")
     try:

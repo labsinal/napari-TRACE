@@ -181,7 +181,7 @@ pip show napari-TRACE
 Every launch also prints one line naming the versions actually in use:
 
 ```text
-napari-TRACE 0.9.0 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
+napari-TRACE 0.10.0 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
 ```
 
 Keep that line with your results. Shape and texture features are computed
@@ -252,8 +252,8 @@ project/                       # run from here
 ```
 
 Experiment data (CSV, mask, image) lives **outside** this tree, in the folder you
-pass as an argument; the tool creates a working copy named `<experiment>_curated`
-next to it.
+pass as an argument; the tool works inside that folder and never overwrites the
+input files (curated results are saved as `*_curated` files next to them).
 
 ---
 
@@ -280,9 +280,9 @@ napari-trace
 ```
 
 From there the tool follows the loading flow described below: it finds the CSV,
-mask and movie in that folder, asks you to confirm the column mapping, copies
-everything into an `<experiment>_curated` working folder and opens napari. Your
-original files are never written to.
+mask and movie in that folder, asks you to confirm the column mapping and opens
+napari. Nothing is copied: what the tool needs is added to the same folder, and
+your original CSV and mask are never written to.
 
 ### Command-line arguments
 
@@ -348,13 +348,17 @@ column (`parent_id`, `mother_id`, ...), it is detected and preserved.
 
 ## The loading flow
 
-1. **Working copy.** On first open of a folder, a sibling folder
-   `<name>_curated` is created and the whole source is copied into it — both
-   top-level files and subfolders (e.g. per-frame TIF folders for the mask,
-   image or extra channels). Everything, including saving and any derived
-   stacks, happens on that copy; the original folder is never modified.
-   Reopening the `_curated` folder resumes the session (recognized via
-   `curator_meta.json`).
+1. **Work in place.** The tool works inside the folder you open; nothing is
+   copied, so large stacks are not duplicated on disk. It adds only what it
+   needs there: `curator_meta.json`, the curated table and mask
+   (`<csv>_curated.csv`, `<mask>_curated.tif`, written on the first save or
+   relabel), a stack built once from a per-frame folder when the mask or image
+   is given that way, and the `backups/` and `exports/` folders. The original
+   CSV and mask are never overwritten; reopening the folder loads the curated
+   files (recorded in `curator_meta.json`). A mask stack the tool built from a
+   frame folder is already its own file, so it is saved directly. A
+   `<name>_curated` folder made by an older version is still reused when you
+   open the original folder, so earlier curation is not lost.
 2. **File discovery.** The tool tries to find the CSV (names containing
    "track"), the mask (names containing "mask"/"label"/"seg") and the image (the
    remaining `.tif`). Anything it cannot resolve is requested through a dialog;
@@ -372,7 +376,7 @@ column (`parent_id`, `mother_id`, ...), it is detected and preserved.
    fluorescence — rely on it). If the mask instead uses per-frame segmentation
    labels, a dialog reports the low match and offers to relabel the mask (by each
    row's centroid) so pixel value == `track_id`; the corrected mask is written
-   into the working copy. Declining leaves the mask as-is (mask-derived features
+   as the curated mask (the original mask file is untouched). Declining leaves the mask as-is (mask-derived features
    would be NaN).
 6. **Automatic thresholds** (default). The anomaly thresholds are derived from
    the data: the maximum per-frame jump is the 99.5th percentile of observed
@@ -720,7 +724,7 @@ Both live in collapsed sections of the panel.
   back (backed up first when backup is on) and the pairing fraction is recorded
   in the measurement provenance.
 
-**REFINE PAINTED CELL (CloMA-style).** The principle comes from the reference
+**REFINE PAINTED CELL.** The principle comes from the reference
 mode of CloMA (labsinal/CloMA).
 
 1. Pick the layer (**Nucleus mask** or **Whole-cell mask**) and the **threshold
@@ -869,8 +873,8 @@ back with "Rescue orphan masks" -- ignore and save with errors, or cancel),
 checks for duplicate IDs (same cell twice in one frame) and refuses to save if
 any exist, backs up the current files to `backups/<timestamp>/` (unless "Keep a
 backup of the previous files on save" is unticked), writes atomically (temp file + rename), recomputes border
-contact and area against the final mask, and reloads from disk. It overwrites the
-CSV and mask inside the `_curated` working folder — never your originals.
+contact and area against the final mask, and reloads from disk. It writes the
+curated CSV and mask (`*_curated`), never your original files.
 
 After saving, it also writes a set of **derived export tables** into an
 `exports/` subfolder (best-effort: a failure here never affects the saved CSV).
@@ -1039,7 +1043,8 @@ bleed one cell's signal into another's ring.
 - **Add fluorescence channel…** — load an extra channel without restarting: pick
   a single TIF **stack** or a **folder of per-frame TIFs** (same as the mask and
   image), tag its color and "measure" flag, and it is added as a layer and
-  **copied into the `_curated` working folder**, so it reloads automatically in
+  **recorded in the experiment folder** (a stack picked from another folder is
+  copied in; a frame folder becomes one stack), so it reloads automatically in
   later sessions (recorded in `curator_meta.json`).
 - **Configure channels (color / measure)…** — re-open the tag dialog for the
   channels already loaded to change a color or toggle the "measure" flag on/off
@@ -1133,11 +1138,13 @@ The columns produced for every marked channel, in `<base>_features.csv` /
 
 ## Generated files
 
-Everything lives inside the `<experiment>_curated` working folder:
+Everything is added to the experiment folder itself (or to an older
+`<experiment>_curated` folder, when one exists):
 
 | File | Purpose |
 |---|---|
-| working copies of CSV, mask, image | The working data, overwritten on save. |
+| `<csv>_curated.csv`, `<mask>_curated.tif` | The curated table and mask, overwritten on each save. The original files stay as they are. |
+| `<folder>_stack.tif` | Only when the mask or image was given as a folder of frames: the stack built from it once. |
 | `curator_meta.json` | Marks the folder as a curation session. |
 | `backups/<timestamp>/` | Copy of the files before each save (when "Keep a backup of the previous files on save" is ticked, the default). |
 | `<base>_wholecell_stack.tif` or the copied cell-mask file | Working copy of the whole-cell mask, relabelled on save (paired cells carry the `track_id`). |
@@ -1149,7 +1156,7 @@ Everything lives inside the `<experiment>_curated` working folder:
 
 The saved CSV uses the internal schema (`track_id`, `frame`, `pos_x`, `pos_y`,
 `outcome`, `parent_id`, `continuous_label`, `treatment`, `at_border`, `area_px`)
-and is read back as such when you reopen the `_curated` folder. If you used the
+and is read back as such when you reopen the folder. If you used the
 gap-fill tool, an extra `interpolated` boolean column marks the synthesized rows
 and round-trips with the file.
 

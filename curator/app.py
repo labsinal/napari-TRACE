@@ -107,13 +107,19 @@ def main():
         print(f"Reopening curated folder: {work_dir}")
     else:
         work_dir, is_first = data_io.setup_working_directory(source_folder)
-        print(f"{'First run -- working copy created' if is_first else 'Reopening work folder'}: {work_dir}")
+        print(f"{'First run -- working in place' if is_first else 'Reopening work folder'}: {work_dir}")
 
     # -- resolve inputs --
     csv_path, mask_path, image_path, mask_folder, image_folder = io_adapters.resolve_paths(work_dir)
     csv_path = args.csv or csv_path
     mask_path = args.mask or mask_path
     image_path = args.image or image_path
+    # In-place folders: reopen the curated table/mask saved by an earlier session.
+    cur_csv, cur_mask = data_io.existing_curated(work_dir)
+    if cur_csv and not args.csv:
+        csv_path = cur_csv
+    if cur_mask and not args.mask:
+        mask_path, mask_folder = cur_mask, None
 
     if not csv_path or not os.path.exists(csv_path):
         csv_path = ask_file("Select tracking CSV/TXT", work_dir, "Tables (*.csv *.txt)")
@@ -159,6 +165,9 @@ def main():
             mask_folder=mask_folder, image_folder=image_folder, work_dir=work_dir)
     except Exception as exc:
         return print(f"Failed to load files: {exc}")
+    # Saves never overwrite the inputs: in place they go to *_curated files.
+    csv_path, mask_path = data_io.curated_paths(
+        work_dir, csv_path, mask_path, mask_built=mask_folder is not None)
 
     # -- image/mask coherence: warn (don't block) before going further --
     if warnings:
@@ -192,8 +201,8 @@ def main():
             "clicks, focus and every mask-derived feature (area, morphometry, "
             "fluorescence) rely on it, otherwise those features are NaN.\n\n"
             "Relabel the mask now so it matches the table? (Recommended. The "
-            "relabelled mask is written into the working copy; your original "
-            "folder is untouched.)")
+            "relabelled mask is written as the curated mask; your original "
+            "mask file is untouched.)")
         box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
         box.setDefaultButton(QMessageBox.Yes)
         if box.exec_() == QMessageBox.Yes:
@@ -262,8 +271,11 @@ def main():
         # can contain a channel token (C1_1..., _ch...), so exclude it by path.
         cell_file = (data_io.read_meta(work_dir).get("cell_mask") or {}).get("file")
         cell_path = os.path.join(work_dir, cell_file) if cell_file else None
+        cur = data_io.read_meta(work_dir).get("curated") or {}
+        originals = [os.path.join(work_dir, cur[k]) for k in ("orig_csv", "orig_mask")
+                     if cur.get(k)]
         channel_paths = channels_mod.discover_channel_sources(
-            work_dir, used_paths=(csv_path, mask_path, image_path, cell_path))
+            work_dir, used_paths=(csv_path, mask_path, image_path, cell_path, *originals))
         if channel_paths:
             print(f"Auto-discovered {len(channel_paths)} extra channel(s): "
                   + ", ".join(os.path.basename(p) for p in channel_paths))

@@ -102,30 +102,57 @@ def set_channel_measure(work_dir, name, measure, color=None):
 
 
 def setup_working_directory(source_folder):
-    """Create a _curated sibling folder on first run; reuse it afterwards."""
-    curated_name = os.path.basename(source_folder.rstrip("/\\")) + "_curated"
-    work_dir = os.path.join(os.path.dirname(source_folder), curated_name)
+    """Work inside the experiment folder itself; nothing is copied.
 
+    A sibling ``<folder>_curated`` made by versions before 0.10 is still reused
+    when it points back at this folder, so earlier curation is not lost. Inputs
+    are never overwritten: saves go to ``*_curated`` files (see ``curated_paths``).
+    """
+    legacy = os.path.join(os.path.dirname(source_folder.rstrip("/\\")),
+                          os.path.basename(source_folder.rstrip("/\\")) + "_curated")
+    if read_meta(legacy).get("source_folder") == source_folder:
+        return legacy, False
+    write_meta(source_folder, {"source_folder": source_folder, "version": 6,
+                               "in_place": True})
+    return source_folder, True
+
+
+def _curated_name(path):
+    stem, ext = os.path.splitext(path)
+    return path if stem.endswith("_curated") else stem + "_curated" + ext
+
+
+def existing_curated(work_dir):
+    """(csv, mask) curated files already written in an in-place folder, else None."""
+    cur = read_meta(work_dir).get("curated") or {}
+    out = []
+    for key in ("csv", "mask"):
+        fp = os.path.join(work_dir, cur[key]) if cur.get(key) else None
+        out.append(fp if fp and os.path.exists(fp) else None)
+    return tuple(out)
+
+
+def curated_paths(work_dir, csv_path, mask_path, mask_built):
+    """Where an in-place session saves: the original table and mask stay as
+    they are and the curated ones get a ``_curated`` suffix next to them. A mask
+    stack the curator built from a frame folder is already its own file, so it
+    is saved in place instead of being copied once more. Records the names in
+    the meta so the next session opens the curated files."""
     meta = read_meta(work_dir)
-    if meta.get("source_folder") == source_folder:
-        return work_dir, False
-
-    os.makedirs(work_dir, exist_ok=True)
-    # Copy the whole source into the working copy -- BOTH top-level files (CSV,
-    # stacks) AND subfolders (per-frame TIF folders for the mask/image/extra
-    # channels). Copying only files left frame-folder inputs behind, so the
-    # working copy was missing channels and stacks lived next to the source.
-    for fname in os.listdir(source_folder):
-        src = os.path.join(source_folder, fname)
-        dst = os.path.join(work_dir, fname)
-        if os.path.exists(dst):
-            continue
-        if os.path.isfile(src):
-            shutil.copy2(src, dst)
-        elif os.path.isdir(src):
-            shutil.copytree(src, dst)
-    write_meta(work_dir, {"source_folder": source_folder, "version": 6})
-    return work_dir, True
+    if not meta.get("in_place"):
+        return csv_path, mask_path
+    new_csv = os.path.join(work_dir, os.path.basename(_curated_name(csv_path)))
+    if os.path.splitext(new_csv)[1].lower() == ".txt":   # saved as CSV
+        new_csv = os.path.splitext(new_csv)[0] + ".csv"
+    cur = meta.setdefault("curated", {})
+    reopened = os.path.basename(mask_path) == cur.get("mask")
+    new_mask = mask_path if (mask_built or reopened) else os.path.join(
+        work_dir, os.path.basename(_curated_name(mask_path)))
+    cur.setdefault("orig_csv", os.path.basename(csv_path))
+    cur.setdefault("orig_mask", os.path.basename(mask_path))
+    cur.update(csv=os.path.basename(new_csv), mask=os.path.basename(new_mask))
+    write_meta(work_dir, meta)
+    return new_csv, new_mask
 
 
 # ---------------------------------------------------------------------------

@@ -66,6 +66,22 @@ def main():
                              treat.default_config(), Thresholds(min_valid_frames=1), None)
     assert "whole_cell_mask" in viewer.layers, "cell layer not autoloaded"
 
+    # -- a long status line or channel name must not widen the dock sideways
+    from qtpy.QtWidgets import QLabel, QScrollArea
+    docks = [sc for sc in viewer.window._qt_window.findChildren(QScrollArea)
+             if sc.minimumWidth() == 380]
+    width = lambda: [sc.widget().minimumSizeHint().width() for sc in docks]
+    w0 = width()
+    lab = [w for w in QApplication.allWidgets()
+           if isinstance(w, QLabel) and w.text().startswith("Start, paint")][0]
+    lab.setText("Frame 12: repaint a bad cell with its own ID (layer picker), " * 4)
+    from qtpy.QtWidgets import QComboBox
+    for sc in docks:
+        for cb in sc.widget().findChildren(QComboBox):
+            cb.addItem("x" * 150)
+    QApplication.processEvents()
+    assert width() == w0, f"panel widened {w0} -> {width()}"
+
     # -- pairing review
     _click("Pair nuclei <-> cells")
     dlg = [w for w in QApplication.topLevelWidgets()
