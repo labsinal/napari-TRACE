@@ -181,7 +181,7 @@ pip show napari-TRACE
 Every launch also prints one line naming the versions actually in use:
 
 ```text
-napari-TRACE 0.13.3 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
+napari-TRACE 0.13.4 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
 ```
 
 Keep that line with your results. Shape and texture features are computed
@@ -1195,6 +1195,16 @@ a cell mask is loaded, adds its own time). Texture keeps the intensity range of
 its last full run, so recomputed frames stay comparable with the kept ones;
 delete the `.cache.json` to start from a fresh range. Signal drift is relative
 to the first frame and is always recomputed on the whole movie.
+
+The channels marked **measure** follow the same rule on **SAVE ALL**: their
+features (intensity in every compartment, Haralick and LBP texture) are cached
+per frame in `exports/<base>_<channel>_measure_cache.csv` and its `.cache.json`,
+so a save re-measures only the frames edited since the previous save. Measured
+on a synthetic movie of 20 frames of 1024 × 1024 with 150 nuclei: 141 s for the
+first save, 7 s when nothing changed, 16 s after editing one frame (about 8 s of
+that is the morphometry of the export, which is not cached). The intensity and
+LBP columns match a fresh measurement exactly; Haralick keeps the range of the
+last full run, as above.
 
 Every per-compartment intensity statistic and every ratio is
 **background-subtracted** first: a per-frame background is subtracted and

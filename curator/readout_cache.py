@@ -228,3 +228,48 @@ def load_at_open(csv_path, mask, view_cell=None):
     if meta.get("frozen") and meta["params"].get("kind") == "texture":
         table.attrs["texture"] = meta["frozen"]
     return table, meta, stale
+
+
+def channel_readout(csv_path, params, stack, mask, cell_mask=None, links=None,
+                    texture=True):
+    """Every per-(track, frame) feature of one marked channel for the SAVE export.
+
+    Intensity in all compartments (plus the whole-cell cytoplasm when a cell
+    mask is given), and with ``texture`` the Haralick and LBP sets. Same rules
+    as the buttons: only frames whose masks, links or image changed are redone;
+    Haralick keeps the range of the last full run; LBP is per frame by nature.
+    """
+    name = params["channel"]
+    params = dict(params, kind="measure", texture=bool(texture),
+                  cell_mask=cell_mask is not None)
+    T = mask.shape[0]
+    hashes = frame_hashes(mask, cell_mask, stack, links=links)
+
+    def compute(frames, frozen):
+        sel, idx = _subset(frames, T)
+        out = fluorescence.measure_intensity(
+            stack[sel], mask[sel], channel_name=name,
+            dilation=int(params["dilation"]), gap=int(params["gap"]),
+            background_mode=params["background_mode"],
+            use_ellipse=bool(params["ellipse"]),
+            neighbor_gap=int(params["neighbor_gap"]),
+            cell_mask=None if cell_mask is None else cell_mask[sel],
+            cell_links=_sub_links(links, idx))
+        if texture:
+            hara = fluorescence.haralick_features(
+                stack[sel], mask[sel], channel_name=name,
+                background_mode=params["background_mode"],
+                vmin=None if frozen is None else frozen["vmin"],
+                vmax=None if frozen is None else frozen["vmax"])
+            frozen = frozen or hara.attrs.get("texture")
+            lbp = fluorescence.lbp_features(stack[sel], mask[sel], channel_name=name)
+            out = (out.merge(hara, on=["track_id", "frame"], how="left")
+                      .merge(lbp, on=["track_id", "frame"], how="left"))
+        out["frame"] = idx[out["frame"].to_numpy(dtype=int)]
+        return out, frozen
+
+    table, n = _update(csv_path, params, hashes, None, compute)
+    meta = _load(csv_path)[1] or {}
+    if meta.get("frozen"):
+        table.attrs["texture"] = meta["frozen"]
+    return table, n

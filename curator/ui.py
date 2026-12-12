@@ -63,10 +63,38 @@ from . import triage as triage_mod
 from . import validation as validation_mod
 
 
+def _notification_buttons_take_no_focus():
+    """Work around a napari 0.5.6 crash: clicking a notification's X killed napari.
+
+    Clicking the X gives the button keyboard focus; the notification is then
+    destroyed, Qt reports the focus change, and napari's ``_focus_changed``
+    (napari/_qt/qt_event_loop.py) calls ``findChildren`` on the window while that
+    notification is half-destroyed: "Windows fatal exception: access violation",
+    and the process ends with no Python traceback. A synthetic ``click()`` does
+    not move focus, so tests must use ``QTest.mouseClick`` to see it. Buttons
+    that never take focus never trigger that path. Remove once napari fixes it.
+    """
+    from qtpy.QtCore import Qt
+    from qtpy.QtWidgets import QPushButton
+    from napari._qt.dialogs.qt_notification import NapariQtNotification
+    if getattr(NapariQtNotification, "_trace_no_focus", False):
+        return
+    orig = NapariQtNotification.__init__
+
+    def __init__(self, *args, **kwargs):
+        orig(self, *args, **kwargs)
+        for b in self.findChildren(QPushButton):
+            b.setFocusPolicy(Qt.NoFocus)
+    NapariQtNotification.__init__ = __init__
+    NapariQtNotification._trace_no_focus = True
+
+
 def build_viewer(state, images, csv_path, mask_path, work_dir,
                  treatment_config, thresholds: Thresholds, column_map,
                  channel_layers=None):
     """Construct and run the napari viewer around a CuratorState."""
+    _notification_buttons_take_no_focus()
+
     audit = AuditLog(work_dir)
     review = LineageReview(work_dir)
     cellval = CellValidation(work_dir)
@@ -1456,7 +1484,8 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                 extra_tables=(list(extra_feature_tables)
                               + ([cell_tbl] if cell_tbl is not None else [])) or None,
                 time_table=time_axis["table"], provenance=provenance,
-                cell_mask=cell_relab, cell_links=cell_links)
+                cell_mask=cell_relab, cell_links=cell_links,
+                cache=True)    # marked channels: only edited frames re-measured
             audit.record("export_tables",
                          detail=f"{len(res['files'])} tables, "
                                 f"{res['n_validated_tracks']} validated tracks -> {res['dir']}")

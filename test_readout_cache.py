@@ -81,9 +81,34 @@ def test_reopen_drops_frames_whose_mask_changed():
     assert rc.load_at_open(a + "x", mask)[0] is None
 
 
+def test_export_cache_matches_a_fresh_measure():
+    from curator import exports
+    stack, mask = _movie()
+    T = mask.shape[0]
+    df = pd.DataFrame([(t, f, 15.0, 15.0) for f in range(T) for t in (1, 2)],
+                      columns=["track_id", "frame", "pos_x", "pos_y"])
+    d = tempfile.mkdtemp()
+    ring = dict(dilation=3, gap=1, background_mode="non_cell_median", neighbor_gap=0)
+    kw = dict(channels={"ch": stack}, ring_opts=ring)
+    fresh = exports.features_table(df, mask, **kw)
+    cached = exports.features_table(df, mask, cache_prefix=os.path.join(d, "b"), **kw)
+    ch = [c for c in fresh.columns if c.startswith("ch_")]
+    assert len(ch) > 30 and set(ch) <= set(cached.columns)
+    pd.testing.assert_frame_equal(fresh[ch], cached[ch], check_dtype=False)
+    assert cached.attrs["texture"]["ch"] == fresh.attrs["texture"]["ch"]
+    mask[2, 10:20, 20:24] = 1                                # edit frame 2
+    fresh = exports.features_table(df, mask, **kw)
+    cached = exports.features_table(df, mask, cache_prefix=os.path.join(d, "b"), **kw)
+    meta = rc._load(os.path.join(d, "b_ch_measure_cache.csv"))[1]
+    assert meta is not None
+    not_hara = [c for c in ch if "_hara_" not in c]          # texture keeps its range
+    pd.testing.assert_frame_equal(fresh[not_hara], cached[not_hara], check_dtype=False)
+
+
 if __name__ == "__main__":
     for fn in (test_cn_only_changed_frames_and_same_as_full,
                test_links_and_cell_mask_change_one_frame,
                test_texture_keeps_its_range_and_drift_covers_the_movie,
-               test_reopen_drops_frames_whose_mask_changed):
+               test_reopen_drops_frames_whose_mask_changed,
+               test_export_cache_matches_a_fresh_measure):
         fn(); print("ok", fn.__name__)

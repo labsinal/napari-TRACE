@@ -78,6 +78,17 @@ def main():
                              treat.default_config(), Thresholds(min_valid_frames=1), None)
     assert "whole_cell_mask" in viewer.layers, "cell layer not autoloaded"
 
+    # -- a notification's buttons must not take focus: on Windows, clicking its X
+    # with focus crashed napari 0.5.6 (access violation in _focus_changed)
+    from qtpy.QtCore import Qt
+    from qtpy.QtWidgets import QPushButton
+    from napari._qt.dialogs.qt_notification import NapariQtNotification
+    from napari.utils.notifications import Notification
+    note = NapariQtNotification.from_notification(
+        Notification("x"), viewer.window._qt_viewer._welcome_widget)
+    assert all(b.focusPolicy() == Qt.NoFocus for b in note.findChildren(QPushButton))
+    note.deleteLater()
+
     # -- a long status line or channel name must not widen the dock sideways
     from qtpy.QtWidgets import QLabel, QScrollArea
     docks = [sc for sc in viewer.window._qt_window.findChildren(QScrollArea)
