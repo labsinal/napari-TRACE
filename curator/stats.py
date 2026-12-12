@@ -30,7 +30,42 @@ from .config import (
 from . import analysis
 
 
+def _hover_track_ids(fig):
+    """Hovering a line or point that carries a gid ("track 12") shows it."""
+    arts = [a for ax in fig.axes for a in (*ax.lines, *ax.collections) if a.get_gid()]
+    if not arts:
+        return
+    tips = {}
+
+    def on_move(event):
+        hit = None
+        if event.inaxes is not None:
+            for a in arts:
+                if a.axes is event.inaxes and a.contains(event)[0]:
+                    hit = a
+                    break
+        changed = False
+        for ax, tip in tips.items():
+            if tip.get_visible() and (hit is None or hit.axes is not ax):
+                tip.set_visible(False)
+                changed = True
+        if hit is not None:
+            ax = hit.axes
+            if ax not in tips:
+                tips[ax] = ax.annotate("", (0, 0), xytext=(8, 8),
+                                       textcoords="offset points", fontsize=8,
+                                       bbox=dict(boxstyle="round", fc="w", alpha=0.9))
+            tips[ax].xy = (event.xdata, event.ydata)
+            tips[ax].set_text(hit.get_gid())
+            tips[ax].set_visible(True)
+            changed = True
+        if changed:
+            fig.canvas.draw_idle()
+    fig.canvas.mpl_connect("motion_notify_event", on_move)
+
+
 def show(fig):
+    _hover_track_ids(fig)
     fig.tight_layout()
     try:
         plt.show(block=False)
@@ -307,14 +342,16 @@ def custom_plot(df, x_col, y_col, group_by=None, agg="mean", kind="scatter",
             color = GROUP_COLORS.get(str(key),
                                      cm.get_cmap("tab10")(i % 10))
             ax.plot(grp.index, grp.values, marker="o", ms=3, linewidth=1.6,
-                    label=str(key), color=color)
+                    label=str(key), color=color,
+                    gid=f"{group_by} {key}")
         if show_legend:
             ax.legend(title=group_by, fontsize=8, loc="best")
     elif group_by and group_by in d.columns and kind == "scatter":
         for i, (key, g) in enumerate(d.groupby(group_by)):
             color = GROUP_COLORS.get(str(key), cm.get_cmap("tab10")(i % 10))
             ax.scatter(g[x_col], g[y_col], s=16, alpha=0.5,
-                       label=str(key), color=color, edgecolors="none")
+                       label=str(key), color=color, edgecolors="none",
+                       gid=f"{group_by} {key}")
         if show_legend:
             ax.legend(title=group_by, fontsize=8, loc="best")
     else:
@@ -581,7 +618,7 @@ def trajectories(df, mask=None, mode="timeseries", y_col=None,
         if mode == "spider":
             X = xs - xs[0]
             Y = ys - ys[0]
-            ax.plot(X, Y, color=color, alpha=0.6, linewidth=1.0)
+            ax.plot(X, Y, color=color, alpha=0.6, linewidth=1.0, gid=f"track {int(tid)}")
             if show_labels:
                 _label_line_end(ax, X, Y, int(tid), color)
             continue
@@ -623,7 +660,7 @@ def trajectories(df, mask=None, mode="timeseries", y_col=None,
                 yvals = np.convolve(yvals, kern, mode="same")
             xvals = frames
 
-        ax.plot(xvals, yvals, color=color, alpha=0.6, linewidth=1.0)
+        ax.plot(xvals, yvals, color=color, alpha=0.6, linewidth=1.0, gid=f"track {int(tid)}")
         if len(xvals):
             max_x = max(max_x, float(np.nanmax(xvals)))
         if show_labels:

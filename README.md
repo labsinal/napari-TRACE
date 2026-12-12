@@ -181,7 +181,7 @@ pip show napari-TRACE
 Every launch also prints one line naming the versions actually in use:
 
 ```text
-napari-TRACE 0.13.2 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
+napari-TRACE 0.13.3 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
 ```
 
 Keep that line with your results. Shape and texture features are computed
@@ -1087,6 +1087,13 @@ legend.
 > treatment, kind = scatter — shows whether longer-lived cells move slower, split
 > by treatment phase.
 
+Readouts measured in the session (**Compute C/N ratio**, **Measure nuclear
+texture**) join the per-frame table of every plot as soon as they are computed:
+their columns appear in the Y lists of the temporal gradient, the trajectory
+timeseries and the custom plot, without saving first. In the plot that opens
+after a measurement and in the trajectory and custom plots grouped by
+`track_id`, hovering a line or point shows which track it belongs to.
+
 ### Fluorescence channels & features
 
 The **FLUORESCENCE** section (collapsed by default) drives the fluorescence
@@ -1170,6 +1177,25 @@ Both buttons accumulate their result in memory and merge it into
 `<base>_features.csv` on the next **SAVE ALL**; they do not write to the main
 tracking table.
 
+**Only edited frames are recomputed.** Each readout CSV doubles as a cache: next
+to it, `<same name>.cache.json` holds the parameters used and a fingerprint of
+every frame (nucleus mask, paired whole-cell mask, channel image and the
+nucleus-to-cell links). Clicking a button again, or **SAVE ALL**, recomputes
+only the frames whose fingerprint changed and keeps the rest; changing any
+parameter (channel, ring, background, ellipse, neighbour gap, ROI) recomputes
+the whole movie. The unit is the frame, not the cell, because a cell's numbers
+depend on its whole frame: the automatic background is measured outside every
+nucleus and the ring keeps clear of neighbours, so editing one cell can change
+another. Reopening a session loads the cached readouts back into the plots and
+exports without recomputing; frames whose masks changed since the cache was
+written are left blank until the next click or save. Measured on a synthetic
+movie of 60 frames of 1024 × 1024 with 150 nuclei: 218 s for the first C/N, 1.6 s
+when nothing changed, 5 s after editing one frame (the whole-cell pairing, when
+a cell mask is loaded, adds its own time). Texture keeps the intensity range of
+its last full run, so recomputed frames stay comparable with the kept ones;
+delete the `.cache.json` to start from a fresh range. Signal drift is relative
+to the first frame and is always recomputed on the whole movie.
+
 Every per-compartment intensity statistic and every ratio is
 **background-subtracted** first: a per-frame background is subtracted and
 clipped at zero, using whichever strategy the **Background ROI** picker selects
@@ -1210,7 +1236,7 @@ Everything is added to the experiment folder itself (or to an older
 | `lineage_review.json` | Which lineages (by root) you marked reviewed. |
 | `cell_validation.json` | Which individual cells you confirmed in a validation sample. |
 | `triage_review.json` | Which triage-queue cells you ticked off as triaged. |
-| `exports/<base>_*.csv` | Derived tables. On SAVE ALL: `validated_cells`, `features`, `windows`, `summary` (each also as a `_validated` copy), plus `fluorescence` when a channel is marked "measure". Written immediately by their buttons: `<channel>_cn_ratio`, `<channel>_nuclear_texture` (see Fluorescence channels & features). |
+| `exports/<base>_*.csv` | Derived tables. On SAVE ALL: `validated_cells`, `features`, `windows`, `summary` (each also as a `_validated` copy), plus `fluorescence` when a channel is marked "measure". Written immediately by their buttons: `<channel>_cn_ratio`, `<channel>_nuclear_texture`, each with a `.cache.json` of per-frame fingerprints so only edited frames are recomputed (see Fluorescence channels & features). |
 
 The saved CSV uses the internal schema (`track_id`, `frame`, `pos_x`, `pos_y`,
 `outcome`, `parent_id`, `continuous_label`, `treatment`, `at_border`, `area_px`)

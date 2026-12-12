@@ -1247,6 +1247,23 @@ def _shape_of(plane, label):
     return nma_descriptors(regionprops(crop)[0])
 
 
+def with_extra_tables(df, extra_tables):
+    """Per-frame table plus the readouts measured in the session (fluorescence).
+
+    Same rule as the export: joined on (track, frame), a column already in
+    ``df`` (or in an earlier table) is kept, so the first measurement wins.
+    """
+    out = df
+    for t in extra_tables or ():
+        if t is None or t.empty or not {COL_TRACK, COL_FRAME} <= set(t.columns):
+            continue
+        new = [c for c in t.columns if c not in out.columns]
+        if new:
+            t = t[[COL_TRACK, COL_FRAME] + new].drop_duplicates([COL_TRACK, COL_FRAME])
+            out = out.merge(t, on=[COL_TRACK, COL_FRAME], how="left")
+    return out
+
+
 def track_timeline(df, mask, track_id, extra_tables=(), cell_stack=None):
     """Everything known about one cell, one row per frame it appears in.
 

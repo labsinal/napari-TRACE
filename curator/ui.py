@@ -45,6 +45,7 @@ from .config import (
 )
 from . import analysis, lineage, stats, curation_ops as ops, treatment as treat
 from . import fluorescence
+from . import readout_cache as rc
 from . import cells as cells_mod
 from . import exports
 from .audit import AuditLog
@@ -1396,6 +1397,8 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         viewer.dims.current_step = current
         show_info(f"Saved. Backup at: {bdir}" if bdir else "Saved (no backup).")
 
+        _refresh_readouts()        # only the frames edited since the last measure
+
         # Derived export tables (full + validated copies). Best-effort: the core
         # save already succeeded, so a failure here never loses curation work.
         try:
@@ -2078,41 +2081,73 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     btn_erk = PushButton(text="Compute C/N ratio")
     btn_53bp1 = PushButton(text="Measure nuclear texture")
 
+    # ---- fluorescence readouts, cached per frame next to their CSV in exports/
+    # (readout_cache): a click or a save recomputes only the frames whose masks,
+    # links or image changed; a reopened session loads them back.
+    readout_specs = {}      # csv path -> (kind, params)
+    readout_tables = {}     # csv path -> table; mirrored into extra_feature_tables
+
+    def _measure_source(name):
+        """File the channel is quantified from (None = the displayed array)."""
+        L = _layer_by_name(name)
+        return None if L is None or L.measurement_is_display else str(L.measure_source)
+
+    def _readout_params(name):
+        return dict(channel=name, source=_measure_source(name),
+                    dilation=int(ring_dilation.value),
+                    gap=int(ring_gap.value),
+                    background_mode=_background_mode_from_choice(bg_roi_layer.value),
+                    ellipse=bool(use_ellipse_cb.value),
+                    neighbor_gap=int(neighbor_gap.value), roi_layer=bg_roi_layer.value)
+
+    def _set_readout(path, table):
+        readout_tables[path] = table
+        extra_feature_tables[:] = list(readout_tables.values())
+        _refresh_plot_columns()
+
+    def _run_readout(kind, params, stack):
+        """(table, frames computed) for one readout, updating its cache."""
+        out_dir, base = _exports_dir_and_base()
+        roi = _roi_from_layer(params["roi_layer"])
+        if kind == "cn":
+            path = os.path.join(out_dir, f"{base}_{params['channel']}{rc.CN_SUFFIX}")
+            _cm, _cl = _paired_cell_mask()
+            view = None if _cm is None else np.asarray(cell_mask["layer"].data)
+            table, n = rc.cn_readout(path, params, stack, state.mask, roi=roi,
+                                     cell_mask=_cm, links=_cl, view_cell=view,
+                                     on_warning=show_error)
+        else:
+            path = os.path.join(out_dir, f"{base}_{params['channel']}{rc.TEXTURE_SUFFIX}")
+            table, n = rc.texture_readout(path, params, stack, state.mask, roi=roi,
+                                          on_warning=show_error)
+        readout_specs[path] = (kind, params)
+        _set_readout(path, table)
+        return table, n
+
+    def _readout_note(what, name, table, n):
+        T = state.mask.shape[0]
+        how = ("all frames computed" if n == T else
+               "nothing changed, taken from the cache" if n == 0 else
+               f"{n} of {T} frames recomputed, the rest from the cache")
+        return (f"{what} of '{name}' for {table['track_id'].nunique()} cells: {how}; "
+                f"added to next export.")
+
     def _erk_ktr():
         name = cyto_channel.value
         stack = _quant_stack_by_name(name)
         if stack is None:
             return show_error("Pick a valid Cytoplasm channel.")
         show_info(_measure_note(name))
-        _cm, _cl = _paired_cell_mask()
-        df = fluorescence.measure_intensity(
-            stack, state.mask, channel_name=name,
-            dilation=int(ring_dilation.value), gap=int(ring_gap.value),
-            background_roi=_roi_from_layer(bg_roi_layer.value),
-            background_mode=_background_mode_from_choice(bg_roi_layer.value),
-            use_ellipse=use_ellipse_cb.value,
-            neighbor_gap=int(neighbor_gap.value), on_warning=show_error,
-            cell_mask=_cm, cell_links=_cl)
-        if df.empty:
+        keep, n = _run_readout("cn", _readout_params(name), stack)
+        if keep is None or keep.empty:
             return show_error("No cells measured.")
-        col = f"{name}_cn_ratio"
-        ratio_cols = [f"{name}_cn_ratio", f"{name}_cn_ratio_mean",
-                     f"{name}_nc_ratio", f"{name}_nc_ratio_mean"]
-        ratio_cols += [c for c in (f"{name}_cn_ratio_cellmask",
-                                   f"{name}_cn_ratio_cellmask_mean") if c in df]
-        keep = df[["track_id", "frame"] + ratio_cols]
-        extra_feature_tables.append(keep)
-        import os
-        out_dir, base = _exports_dir_and_base()
-        keep.to_csv(os.path.join(out_dir, f"{base}_{name}_cn_ratio.csv"), index=False)
         try:
-            fig = stats.custom_plot(keep, "frame", col, group_by="track_id",
+            fig = stats.custom_plot(keep, "frame", f"{name}_cn_ratio", group_by="track_id",
                                     kind="line", show_legend=False)
             stats.show(fig)
         except Exception:
             pass
-        show_info(f"C/N ratio of '{name}' computed for {keep['track_id'].nunique()} cells; "
-                  f"added to next export.")
+        show_info(_readout_note("C/N ratio", name, keep, n))
     btn_erk.clicked.connect(_erk_ktr)
 
     def _dsb_53bp1():
@@ -2121,32 +2156,56 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         if stack is None:
             return show_error("Pick a valid Nucleus channel.")
         show_info(_measure_note(name))
-        inten = fluorescence.measure_intensity(
-            stack, state.mask, channel_name=name,
-            dilation=int(ring_dilation.value), gap=int(ring_gap.value),
-            background_roi=_roi_from_layer(bg_roi_layer.value),
-            background_mode=_background_mode_from_choice(bg_roi_layer.value),
-            use_ellipse=use_ellipse_cb.value,
-            neighbor_gap=int(neighbor_gap.value), on_warning=show_error)
-        hara = fluorescence.haralick_features(
-            stack, state.mask, channel_name=name,
-            background_mode=_background_mode_from_choice(bg_roi_layer.value))
-        drift = fluorescence.signal_drift(stack, state.mask)
-        cols = ["track_id", "frame", f"{name}_nuc_median", f"{name}_nuc_std"]
-        merged = inten[cols].merge(hara, on=["track_id", "frame"], how="left")
-        merged[f"{name}_nuc_cv"] = (
-            merged[f"{name}_nuc_std"] /
-            merged[f"{name}_nuc_median"].replace(0, np.nan))
-        merged = merged.merge(drift.rename(
-            columns={"signal_drift": f"{name}_signal_drift"}),
-            on="frame", how="left")
-        extra_feature_tables.append(merged)
-        import os
-        out_dir, base = _exports_dir_and_base()
-        merged.to_csv(os.path.join(out_dir, f"{base}_{name}_nuclear_texture.csv"), index=False)
-        show_info(f"Nuclear texture of '{name}' computed for {merged['track_id'].nunique()} cells; "
-                  f"added to next export.")
+        merged, n = _run_readout("texture", _readout_params(name), stack)
+        if merged is None or merged.empty:
+            return show_error("No cells measured.")
+        show_info(_readout_note("Nuclear texture", name, merged, n))
     btn_53bp1.clicked.connect(_dsb_53bp1)
+
+    def _refresh_readouts():
+        """Bring every readout of the session up to date (changed frames only)."""
+        for path, (kind, params) in list(readout_specs.items()):
+            stack = _quant_stack_by_name(params["channel"])
+            roi_ok = (params["roi_layer"] in (None, "", _ROI_AUTO_FARCELL, _ROI_AUTO_MEDIAN,
+                                              _ROI_AUTO_IMGMIN)
+                      or params["roi_layer"] in viewer.layers)
+            if stack is None or not roi_ok:
+                show_info(f"Fluorescence of '{params['channel']}' not updated: its "
+                          f"channel or background ROI is not loaded.")
+                continue
+            if _measure_source(params["channel"]) != params.get("source"):
+                # the RAW source is not kept between sessions: never swap RAW
+                # numbers for display ones behind the user's back
+                show_info(f"Fluorescence of '{params['channel']}' not updated: it was "
+                          f"measured from {params.get('source') or 'the displayed layer'}; "
+                          f"set that measurement source again, then save or click.")
+                continue
+            try:
+                _run_readout(kind, params, stack)
+            except Exception as exc:
+                show_error(f"Fluorescence of '{params['channel']}' not updated: {exc}")
+
+    def _load_cached_readouts():
+        import glob
+        out_dir, base = _exports_dir_and_base()
+        view = None if cell_mask["layer"] is None else np.asarray(cell_mask["layer"].data)
+        notes = []
+        for meta_file in sorted(glob.glob(os.path.join(out_dir, glob.escape(base) + "_*.cache.json"))):
+            path = meta_file[:-len(".cache.json")] + ".csv"
+            table, meta, stale = rc.load_at_open(path, state.mask, view)
+            if table is None:
+                continue
+            p = meta["params"]
+            suffix = rc.CN_SUFFIX if p.get("kind") == "cn" else rc.TEXTURE_SUFFIX
+            if os.path.basename(path) != f"{base}_{p.get('channel')}{suffix}":
+                continue                # another session sharing this exports/ folder
+            readout_specs[path] = (p["kind"], p)
+            _set_readout(path, table)
+            notes.append(f"{p['channel']} {'C/N' if p['kind'] == 'cn' else 'texture'}"
+                         + (f" ({len(stale)} edited frames left blank until the next "
+                            f"click or save)" if stale else ""))
+        if notes:
+            show_info("Fluorescence loaded from the cache: " + ", ".join(notes) + ".")
 
     btn_nma = PushButton(text="Plot NMA")
     btn_compare = PushButton(text="Compare cell [A] vs dataset")
@@ -2271,7 +2330,35 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             df = analysis.exclude_border_rows(df)
         if exclude_interp_cb.value and COL_INTERPOLATED in df.columns:
             df = df[~df[COL_INTERPOLATED].fillna(False).astype(bool)]
-        return df
+        # fluorescence measured in this session is plottable before any export
+        return analysis.with_extra_tables(df, extra_feature_tables)
+
+    def _refresh_plot_columns():
+        """Offer newly measured columns in every plot's dropdowns."""
+        new = []
+        for t in extra_feature_tables:
+            new += [c for c in t.columns if c not in state.df.columns and c not in new
+                    and c not in (COL_TRACK, COL_FRAME)
+                    and pd.api.types.is_numeric_dtype(t[c])]
+        if not new:
+            return
+
+        def _extend(combo, extra):
+            keep = combo.value
+            choices = list(combo.choices)
+            full = tuple(choices + [c for c in extra if c not in choices])
+            # a callable becomes magicgui's default, so a later reset_choices
+            # (e.g. when the panel is docked) keeps the new columns
+            combo.choices = lambda _w, full=full: full
+            if keep in combo.choices:
+                combo.value = keep
+        raw_numeric.extend(c for c in new if c not in raw_numeric)
+        _extend(gradient_value, new)
+        _extend(traj_y, new)
+        if custom_source.value == "per-frame table":
+            _extend(custom_x, new)
+            _extend(custom_y, new)
+        _timeline_after_edit(None, None, None)        # an open cell window too
 
     def get_summary():
         return analysis.compute_track_summary(
@@ -2445,6 +2532,8 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         if dlg is not None:
             dlg.set_frame(current_frame())
     viewer.dims.events.current_step.connect(_timeline_frame)
+
+    _load_cached_readouts()
 
     @btn_traj.clicked.connect
     def _traj():

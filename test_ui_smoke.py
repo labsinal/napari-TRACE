@@ -254,6 +254,48 @@ def main():
         if type(sb).__name__ == "QLargeIntSpinBox" and sb.maximum() == 2_000_000_000:
             sb.setValue(4)                 # [A] and [B] alike: Qt's order varies
     assert tl.windowTitle() == "Cell 4 over time" and "cell_cii" not in tl.df   # no cell
+    # -- a measured readout shows up in the plot dropdowns right away
+    from qtpy.QtWidgets import QComboBox
+    def _items_with(suffix):
+        return [cb for cb in QApplication.allWidgets() if isinstance(cb, QComboBox)
+                and any(cb.itemText(i).endswith(suffix) for i in range(cb.count()))]
+    assert not _items_with("_cn_ratio")
+    _click("Compute C/N ratio")
+    assert len(_items_with("_cn_ratio")) >= 4, "C/N not in gradient, trajectory, custom X and Y"
+    assert tl.isVisible() and [c for c in tl.df.columns if c.endswith("_cn_ratio")], \
+        "the open cell window did not pick up the new readout"
+    # -- the readout is cached per frame: a click, an edit, a save, a reopening
+    from curator import readout_cache as rc
+    done, orig = [], rc.cn_readout
+    def _spy(*a, **k):
+        r = orig(*a, **k)
+        done.append(r[1])
+        return r
+    rc.cn_readout = _spy
+    _click("Compute C/N ratio")
+    assert done[-1] == 0, f"nothing changed, yet {done[-1]} frames recomputed"
+    state.mask[1][state.mask[1] == 1] = 0                # erase cell 1 in frame 1
+    labels_layer = viewer.layers[[L.name for L in viewer.layers
+                                  if L.__class__.__name__ == "Labels"][0]]
+    _click("Compute C/N ratio")
+    assert done[-1] == 1, f"one frame edited, {done[-1]} recomputed"
+    n_before = len(done)
+    _click("SAVE ALL")
+    assert len(done) == n_before + 1, "save did not refresh the readout"
+    assert done[-1] == 0, f"save recomputed {done[-1]} frames already up to date"
+    rc.cn_readout = orig
+    old_combos = set(map(id, _items_with("_cn_ratio")))
+    viewer.close()
+    df2, masks2, images2, *_ = data_io.load_data(csv, mask_path, mask_path, None)
+    viewer = ui.build_viewer(CuratorState(df2, masks2), images, csv,   # same pixels as before
+                             mask_path, work, treat.default_config(),
+                             Thresholds(min_valid_frames=1), None)
+    fresh = [cb for cb in _items_with("_cn_ratio") if id(cb) not in old_combos]
+    assert len(fresh) == 4, f"reopened session offers C/N in {len(fresh)} lists, not 4"
+    rc.cn_readout = _spy
+    _click("SAVE ALL")
+    assert done[-1] == 0, f"first save after reopening recomputed {done[-1]} frames"
+    rc.cn_readout = orig
     viewer.close()
     print("UI SMOKE OK", work)
 
