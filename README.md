@@ -181,7 +181,7 @@ pip show napari-TRACE
 Every launch also prints one line naming the versions actually in use:
 
 ```text
-napari-TRACE 0.13.0 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
+napari-TRACE 0.13.1 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
 ```
 
 Keep that line with your results. Shape and texture features are computed
@@ -995,8 +995,11 @@ The **Statistics** tab. All figures open in separate matplotlib windows.
   nucleus in each frame) and any fluorescence measured but not yet saved. Shapes
   are computed from the current masks, not from the last save. Above the table,
   a line plot of the column picked in **Plot**, with the current frame marked
-  and gap-filled frames as open dots. Clicking a row jumps to that frame; the
-  window follows a new [A], the current frame and every edit. **Save CSV**
+  and gap-filled frames as open dots. Click or drag on the plot, use the slider
+  under it, or click a row to move the movie through the cell's frames, so the
+  image changes together with the plot; with **Follow cell** on (default) the
+  view stays centred on the cell. The window follows a new [A], the current
+  frame and every edit. **Save CSV**
   writes the table of that cell. Speed, MSD and other whole-trajectory measures
   stay in the exports.
 

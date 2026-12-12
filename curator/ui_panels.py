@@ -16,7 +16,7 @@ import numpy as np
 from qtpy.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QListWidget, QListWidgetItem,
     QLabel, QPushButton, QTabWidget, QWidget, QSpinBox, QComboBox,
-    QTableWidget, QTableWidgetItem, QSplitter, QFileDialog,
+    QTableWidget, QTableWidgetItem, QSplitter, QFileDialog, QSlider, QCheckBox,
 )
 from qtpy.QtCore import Qt
 
@@ -343,13 +343,15 @@ class CellTimelineDialog(QDialog):
 
     ``build_cb(tid)`` returns the per-frame DataFrame (analysis.track_timeline);
     the dialog only displays it. ``show_cell`` reloads it (new [A] or an edit),
-    ``set_frame`` moves the marker of the current frame. Clicking a row jumps.
+    ``set_frame`` moves the marker of the current frame. Clicking a row, the
+    slider, or clicking/dragging on the plot moves the movie to that frame; with
+    "Follow cell" on, ``center_cb(y, x)`` keeps the cell in the middle of the view.
     """
 
-    def __init__(self, parent, tid, build_cb, jump_cb):
+    def __init__(self, parent, tid, build_cb, jump_cb, center_cb=None):
         super().__init__(parent)
-        self.build_cb, self.jump_cb = build_cb, jump_cb
-        self.tid, self.df, self.frame = 0, None, None
+        self.build_cb, self.jump_cb, self.center_cb = build_cb, jump_cb, center_cb
+        self.tid, self.df, self.frame, self._vline = 0, None, None, None
         self.resize(980, 720)
         v = QVBoxLayout(self)
         top = QHBoxLayout()
@@ -359,6 +361,9 @@ class CellTimelineDialog(QDialog):
         self.col = QComboBox()
         self.col.currentTextChanged.connect(lambda _t: self._plot())
         top.addWidget(self.col)
+        self.follow = QCheckBox("Follow cell")
+        self.follow.setChecked(True)
+        top.addWidget(self.follow)
         b_csv = QPushButton("Save CSV")
         b_csv.clicked.connect(self._save)
         top.addWidget(b_csv)
@@ -367,7 +372,17 @@ class CellTimelineDialog(QDialog):
         self.fig = Figure(figsize=(9, 3))
         self.ax = self.fig.add_subplot(111)
         self.canvas = FigureCanvas(self.fig)
-        split.addWidget(self.canvas)
+        # click or drag on the plot = scrub the movie through this cell's frames
+        self.canvas.mpl_connect("button_press_event", self._scrub)
+        self.canvas.mpl_connect("motion_notify_event", self._scrub)
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.valueChanged.connect(self._go)
+        plot_box = QWidget()
+        pv = QVBoxLayout(plot_box)
+        pv.setContentsMargins(0, 0, 0, 0)
+        pv.addWidget(self.canvas)
+        pv.addWidget(self.slider)
+        split.addWidget(plot_box)
         self.table = QTableWidget()
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -393,6 +408,9 @@ class CellTimelineDialog(QDialog):
                 txt = (f"{val:.4g}" if isinstance(val, (float, np.floating)) and np.isfinite(val)
                        else "" if isinstance(val, (float, np.floating)) else str(val))
                 self.table.setItem(i, j, QTableWidgetItem(txt))
+        self.slider.blockSignals(True)
+        self.slider.setRange(0, max(len(df) - 1, 0))
+        self.slider.blockSignals(False)
         numeric = [c for c in df.columns if c not in (COL_TRACK, COL_FRAME)
                    and np.issubdtype(df[c].dtype, np.number) and df[c].notna().any()]
         keep = self.col.currentText()
@@ -407,15 +425,44 @@ class CellTimelineDialog(QDialog):
         self._plot()
 
     def set_frame(self, frame):
+        """Follow the movie: move the marker (no full redraw), the slider, the row."""
         self.frame = int(frame)
-        self._plot()
+        if self._vline is not None:
+            self._vline.set_xdata([self.frame, self.frame])
+            self.canvas.draw_idle()
+        else:
+            self._plot()
         hit = np.flatnonzero(self.df[COL_FRAME].to_numpy() == self.frame) if len(self.df) else []
         if len(hit):
             self.table.selectRow(int(hit[0]))
+            self.slider.blockSignals(True)
+            self.slider.setValue(int(hit[0]))
+            self.slider.blockSignals(False)
+
+    def _go(self, row):
+        """Move the movie to this cell's row-th frame (and keep the cell centred)."""
+        if self.df is None or not len(self.df):
+            return
+        r = self.df.iloc[int(row)]
+        self.jump_cb(int(r[COL_FRAME]), self.tid)
+        if (self.follow.isChecked() and self.center_cb is not None
+                and COL_X in self.df and COL_Y in self.df
+                and np.isfinite(r[COL_X]) and np.isfinite(r[COL_Y])):
+            self.center_cb(float(r[COL_Y]), float(r[COL_X]))
+
+    def _scrub(self, event):
+        if event.inaxes is not self.ax or event.xdata is None or self.df is None:
+            return
+        if event.name == "motion_notify_event" and event.button != 1:
+            return
+        frames = self.df[COL_FRAME].to_numpy()
+        if len(frames):
+            self._go(int(np.argmin(np.abs(frames - event.xdata))))
 
     def _plot(self):
         ax, df, c = self.ax, self.df, self.col.currentText()
         ax.clear()
+        self._vline = None
         if df is not None and c and c in df:
             x, y = df[COL_FRAME].to_numpy(), df[c].to_numpy(dtype=float)
             ax.plot(x, y, "-", color="#4C72B0", lw=1.5)
@@ -424,8 +471,8 @@ class CellTimelineDialog(QDialog):
             ax.plot(x[~gap], y[~gap], "o", color="#4C72B0", ms=4)
             ax.plot(x[gap], y[gap], "o", mfc="white", mec="#4C72B0", ms=4,
                     label="gap-filled" if gap.any() else None)
-            if self.frame is not None:
-                ax.axvline(self.frame, color="#C44E52", lw=1, ls="--", label="current frame")
+            self._vline = ax.axvline(self.frame if self.frame is not None else x[0],
+                                     color="#C44E52", lw=1, ls="--", label="current frame")
             ax.set_xlabel("frame")
             ax.set_ylabel(c)
             if ax.get_legend_handles_labels()[0]:
@@ -434,7 +481,7 @@ class CellTimelineDialog(QDialog):
         self.canvas.draw_idle()
 
     def _row_clicked(self, row, _col):
-        self.jump_cb(int(self.df[COL_FRAME].iloc[row]), self.tid)
+        self._go(row)
 
     def _save(self):
         path, _ = QFileDialog.getSaveFileName(self, "Save cell table",

@@ -2400,7 +2400,9 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             return show_error("Put a cell ID in [A] first.")
         if not (state.df[COL_TRACK] == a).any():
             return show_error(f"Cell {a} is not in the table.")
-        dlg = CellTimelineDialog(None, a, _timeline_table, jump_to)
+        def _center(y, x):
+            viewer.camera.center = (y, x)
+        dlg = CellTimelineDialog(None, a, _timeline_table, jump_to, _center)
         open_dialogs["timeline"] = dlg
         dlg.set_frame(current_frame())
         dlg.show()

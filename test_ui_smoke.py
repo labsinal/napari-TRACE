@@ -203,8 +203,7 @@ def main():
     # -- one cell over time: nucleus + cell shape per frame, follows [A] and frame
     for sb in QApplication.allWidgets():
         if type(sb).__name__ == "QLargeIntSpinBox" and sb.maximum() == 2_000_000_000:
-            sb.setValue(1)
-            break
+            sb.setValue(1)                 # [A] and [B] alike: Qt's order varies
     _click("Cell [A] over time")
     tl = [w for w in QApplication.topLevelWidgets()
           if w.windowTitle() == "Cell 1 over time"][0]
@@ -214,10 +213,21 @@ def main():
     assert tl.frame == 2 and tl.table.currentRow() == 2
     tl._row_clicked(0, 0)
     assert viewer.dims.current_step[0] == 0
+    # scrub: the slider and a drag on the plot move the movie; the camera
+    # follows the cell (track 1 sits at x=13, y=13)
+    viewer.camera.center = (0.0, 50.0, 70.0)
+    tl.slider.setValue(3)
+    assert viewer.dims.current_step[0] == 3
+    assert tuple(np.round(viewer.camera.center[-2:], 3)) == (13.0, 13.0), viewer.camera.center
+    from types import SimpleNamespace
+    tl._scrub(SimpleNamespace(inaxes=tl.ax, xdata=1.2, name="motion_notify_event", button=1))
+    assert viewer.dims.current_step[0] == 1 and tl.slider.value() == 1
+    tl._scrub(SimpleNamespace(inaxes=tl.ax, xdata=3.0, name="motion_notify_event", button=None))
+    assert viewer.dims.current_step[0] == 1, "moving without the button pressed must not scrub"
+    assert list(tl._vline.get_xdata()) == [1, 1]
     for sb in QApplication.allWidgets():
         if type(sb).__name__ == "QLargeIntSpinBox" and sb.maximum() == 2_000_000_000:
-            sb.setValue(4)
-            break
+            sb.setValue(4)                 # [A] and [B] alike: Qt's order varies
     assert tl.windowTitle() == "Cell 4 over time" and "cell_cii" not in tl.df   # no cell
     viewer.close()
     print("UI SMOKE OK", work)
