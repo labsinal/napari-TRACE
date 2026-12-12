@@ -154,9 +154,15 @@ def lineage_tree_figure(df, max_families=60, max_nodes=400,
     norm = Normalize(vmin=float(life.min()), vmax=float(max(life.max(), life.min() + 1e-9)))
     cmap = plt.get_cmap("coolwarm")        # blue = short life, red = long
 
+    # End marks sit half a frame past the last appearance, so a cell born in
+    # the last frame (or seen once) does not hide its dot under its mark.
+    step = (float(time_table.attrs.get("modal_interval_h", 1.0))
+            if time_table is not None else 1.0)
+    marked = alive | left | died | senescent | either
+    end_y = {n: t1[n] + (0.5 * step if n in marked else 0.0) for n in drawn}
     # Life lines: one vertical segment per cell, birth -> last appearance.
     ax.add_collection(LineCollection(
-        [[(pos_x[n], t0[n]), (pos_x[n], t1[n])] for n in drawn],
+        [[(pos_x[n], t0[n]), (pos_x[n], end_y[n])] for n in drawn],
         colors=cmap(norm(life)), linewidths=3.0, zorder=1))
     # Division links, right angles only: across at the parent's last time,
     # then down to the daughter's birth.
@@ -173,11 +179,11 @@ def lineage_tree_figure(df, max_families=60, max_nodes=400,
     # Nodes: ONE vectorized scatter for all of them (the key speedup), at birth.
     xs = np.array([pos_x[n] for n in drawn], dtype=float)
     ys = np.array([t0[n] for n in drawn], dtype=float)
-    # Scale marker size down as the node count grows, so a big tree stays
-    # readable instead of a wall of overlapping blobs.
-    s = 1200 if len(drawn) <= 60 else (500 if len(drawn) <= 200 else 150)
-    sc = ax.scatter(xs, ys, s=s, c=life, cmap=cmap, norm=norm,
-                    edgecolors="#2C3E50", linewidth=2.0, zorder=2)
+    # Small fixed dots with the label beside them: a label inside the dot does
+    # not fit ("1.1.1") and big dots overlap when a daughter is born one frame
+    # after her mother or sisters sit one column apart.
+    sc = ax.scatter(xs, ys, s=70, c=life, cmap=cmap, norm=norm,
+                    edgecolors="#2C3E50", linewidth=1.2, zorder=3)
     cb = fig.colorbar(sc, ax=ax, fraction=0.03, pad=0.02)
     cb.set_label(f"time alive in the movie ({unit}s)")
     # End marks, coloured like the cell's line.
@@ -191,33 +197,28 @@ def lineage_tree_figure(df, max_families=60, max_nodes=400,
         sel = [n for n in drawn if n in group]
         if not sel:
             continue
-        ax.scatter([pos_x[n] for n in sel], [t1[n] for n in sel], marker=marker,
-                   s=260, c=[t1[n] - t0[n] for n in sel], cmap=cmap, norm=norm,
-                   linewidths=3.0, zorder=2)
+        ax.scatter([pos_x[n] for n in sel], [end_y[n] for n in sel], marker=marker,
+                   s=110, c=[t1[n] - t0[n] for n in sel], cmap=cmap, norm=norm,
+                   linewidths=2.5, zorder=2)
         handles.append(Line2D([], [], color="#2C3E50", marker=marker, linestyle="",
-                              markersize=11, markeredgewidth=3, label=text))
-    if handles:
-        ax.legend(handles=handles, loc="lower right", frameon=False, fontsize=9)
+                              markersize=9, markeredgewidth=2.5, label=text))
+    if handles:      # in a strip of its own under the plot, never over the data
+        fig.legend(handles=handles, loc="lower center", ncol=len(handles),
+                   frameon=False, fontsize=9, bbox_to_anchor=(0.5, 0.005))
     # Labels: the genealogy path (1 -> 1.1, 1.2 -> 1.1.1 ...) derived from
     # parent_id, NOT the raw track_id. This is purely a display translation;
-    # IDs and the mask are never rewritten. The real track_id is shown small
-    # underneath (when the tree is small enough to read) so cells can still be
-    # located in the curator.
+    # IDs and the mask are never rewritten. The real track_id goes on a second
+    # line so cells can still be located in the curator.
     hlabels = lineage.hierarchical_labels(df)
     if len(drawn) <= 200:
-        fs = 12 if len(drawn) <= 60 else 8
-        show_ids = len(drawn) <= 60
         for n in drawn:
-            ax.text(pos_x[n], t0[n], hlabels.get(n, str(n)),
-                    ha="center", va="center", fontsize=fs,
-                    fontweight="bold", color="#1A252F", zorder=3)
-            if show_ids:
-                ax.annotate(f"id {n}", (pos_x[n], t0[n]), xytext=(24, 0),
-                            textcoords="offset points", ha="left", va="center",
-                            fontsize=8, color="#5D6D7E", zorder=3)
+            ax.annotate(f"{hlabels.get(n, str(n))}\nid {n}", (pos_x[n], t0[n]),
+                        xytext=(6, 0), textcoords="offset points", ha="left",
+                        va="center", fontsize=7, linespacing=1.0, color="#1A252F",
+                        zorder=4)
 
     # Set limits explicitly (LineCollection/scatter don't autoscale reliably).
-    ends = [t1[n] for n in drawn]
+    ends = [end_y[n] for n in drawn]
     pad = max(1.0, 0.05 * (max(ends) - min(ys)))
     ax.set_xlim(min(xs) - 1, max(xs) + 1)
     ax.set_ylim(max(ends) + pad, min(ys) - pad)      # time runs downwards
@@ -225,5 +226,5 @@ def lineage_tree_figure(df, max_families=60, max_nodes=400,
     ax.set_xticks([])
     for side in ("top", "right", "bottom"):
         ax.spines[side].set_visible(False)
-    fig.tight_layout()
+    fig.tight_layout(rect=(0, 0.06 if handles else 0, 1, 1))
     return fig

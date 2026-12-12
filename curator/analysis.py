@@ -1233,3 +1233,54 @@ def check_mass_conservation(df, mask=None, thresholds=None, border_margin=0,
                 "unexplained_disappeared": set(int(x) for x in unexplained_disappeared),
             })
     return rep
+
+
+def _shape_of(plane, label):
+    """NMA descriptors of one label in one plane (cropped, so it stays cheap)."""
+    from skimage.measure import regionprops
+    ys, xs = np.nonzero(np.asarray(plane) == label)
+    if ys.size == 0:
+        return None
+    y0, y1 = max(ys.min() - 1, 0), ys.max() + 2
+    x0, x1 = max(xs.min() - 1, 0), xs.max() + 2
+    crop = (np.asarray(plane)[y0:y1, x0:x1] == label).astype(np.uint8)
+    return nma_descriptors(regionprops(crop)[0])
+
+
+def track_timeline(df, mask, track_id, extra_tables=(), cell_stack=None):
+    """Everything known about one cell, one row per frame it appears in.
+
+    Joins the curation table, the nuclear shape measured now on ``mask`` (NII
+    and its terms), the whole-cell shape on ``cell_stack`` when given (``cell_``
+    prefix, CII instead of NII) and any per-(track, frame) ``extra_tables``
+    (fluorescence measured but not saved yet). Shapes are computed live, so they
+    follow the current masks, not the last save. The cell of a nucleus is its
+    stored ``cell_label`` once a pairing wrote ``cell_link``; before that, the
+    cell carrying the nucleus' own ID. Gap-filled frames have no mask: NaN.
+    """
+    tid = int(track_id)
+    rows = df[df[COL_TRACK] == tid].sort_values(COL_FRAME)
+    linked = "cell_link" in rows.columns and "cell_label" in rows.columns
+    nuc, cel = [], []
+    for f, r in zip(rows[COL_FRAME].astype(int), rows.itertuples(index=False)):
+        d = _shape_of(mask[f], tid)
+        if d is not None:
+            nuc.append({COL_FRAME: f, **d})
+        if cell_stack is not None:
+            c = int(getattr(r, "cell_label") or 0) if linked else tid
+            d = _shape_of(cell_stack[f], c) if c else None
+            if d is not None:
+                cel.append({COL_FRAME: f, **{"cell_" + k.replace("nii", "cii"): v
+                                              for k, v in d.items()}})
+    out = rows.reset_index(drop=True)
+    for part in (pd.DataFrame(nuc), pd.DataFrame(cel)):
+        if not part.empty:
+            # live values replace stale ones saved in the table
+            out = out.drop(columns=[c for c in part if c != COL_FRAME and c in out])
+            out = out.merge(part, on=COL_FRAME, how="left")
+    for t in extra_tables:
+        t = t[t[COL_TRACK] == tid]
+        new = [c for c in t.columns if c not in out.columns]
+        if new:
+            out = out.merge(t[[COL_FRAME] + new], on=COL_FRAME, how="left")
+    return out

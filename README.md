@@ -75,7 +75,7 @@ validate that accepted batch with a random sample and an empirical error rate.
   nucleus mask. On save each nucleus is paired with the cell that holds most of
   it, the pairing is reviewed in a list (multinucleated cells, unpaired nuclei,
   orphan cells), links can be edited by hand, and the Cellular Irregularity
-  Index (CII, CellMorph) of every cell goes to the table. With an ERK-KTR channel, the cytoplasm can also be
+  Index (CII, CellMorph) of every cell goes to the table. With a cytoplasmic channel, the cytoplasm can also be
   measured as cell minus nucleus, next to the classic ring.
 - **Assisted refine** after CloMA: open a painting session, paint thick over
   badly segmented cells (with their own ID) and over cells nobody segmented
@@ -181,7 +181,7 @@ pip show napari-TRACE
 Every launch also prints one line naming the versions actually in use:
 
 ```text
-napari-TRACE 0.12.0 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
+napari-TRACE 0.13.0 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
 ```
 
 Keep that line with your results. Shape and texture features are computed
@@ -988,6 +988,17 @@ The **Statistics** tab. All figures open in separate matplotlib windows.
   robust Z against all cells is ≥ 3, so you can tell at a glance, characteristic
   by characteristic, where the cell stands out. Covers migration, area and the
   nuclear-morphometry metrics (including NII).
+- **Cell [A] over time** — a window with everything known about the cell in
+  [A], one row per frame: the curation table, the nuclear shape (area,
+  perimeter, NII and its terms), the whole-cell shape when a whole-cell mask is
+  loaded (`cell_` columns, CII and its variants, for the cell linked to that
+  nucleus in each frame) and any fluorescence measured but not yet saved. Shapes
+  are computed from the current masks, not from the last save. Above the table,
+  a line plot of the column picked in **Plot**, with the current frame marked
+  and gap-filled frames as open dots. Clicking a row jumps to that frame; the
+  window follows a new [A], the current frame and every edit. **Save CSV**
+  writes the table of that cell. Speed, MSD and other whole-trajectory measures
+  stay in the exports.
 
 ### Quick statistics
 
@@ -1092,10 +1103,11 @@ bleed one cell's signal into another's ring.
   at any time (e.g. to stop a channel from dumping its full per-compartment set
   into `<base>_features.csv`). The change takes effect on the next **SAVE ALL**
   and is remembered across sessions for button-added channels. The interactive
-  ERK-KTR / 53BP1 buttons work regardless of this flag.
-- **Cytoplasm channel (ERK-KTR)** and **Nucleus channel (53BP1)** — two separate
-  pickers so both roles are selected at once. The ERK-KTR button and the ring
-  preview use the cytoplasm channel; the 53BP1 button uses the nucleus channel.
+  C/N ratio and nuclear texture buttons work regardless of this flag.
+- **Cytoplasm channel** and **Nucleus channel** — two separate pickers so both
+  roles are selected at once, whatever the markers are. The C/N ratio button and
+  the ring preview use the cytoplasm channel; the nuclear texture button uses the
+  nucleus channel.
 - **Cytoplasm ring width (px)** (`dilation`) and **ring gap from nucleus (px)**
   (`gap`) — the ring starts `gap` px outside the nuclear boundary and is
   `dilation` px wide. Defaults are 2 px dilation, 1 px gap.
@@ -1122,32 +1134,32 @@ bleed one cell's signal into another's ring.
   at the cost of ignoring the nucleus's real shape when sampling the
   surrounding cytoplasm. Either way the nucleus itself is always measured on
   its real segmentation; only the ring's geometry changes. Applies to the ring
-  preview and both buttons below (harmless, with no effect, for 53BP1, which
-  never reads the ring).
+  preview and both buttons below (harmless, with no effect, for the nuclear
+  texture, which never reads the ring).
 - **Preview ring on a random nucleus** — opens a small-multiples figure showing
   the ring growing (dilation = 1, 2, 3, ...) on one real nucleus from the
   movie, in the currently selected geometry, overlaid on the channel and with
   neighboring nuclei shaded, so you can sanity-check the parameters against the
   actual cell density before running a full measurement.
-- **Compute ERK-KTR C/N (cytoplasm channel → features)** — for the selected
+- **Compute C/N ratio** — for the selected
   **Cytoplasm channel**, computes the ring/nucleus (cytoplasm/nucleus) intensity
   ratio per (track, frame) — both median- and mean-based, and both directions
   (C/N and N/C) — plots the median-based C/N per track, adds all four ratio
-  columns to the export, and writes `<base>_erk_ktr.csv`. A high C/N (low N/C)
-  indicates active ERK signalling driving the KTR reporter out of the nucleus,
-  per the ERK-KTR ring/annulus convention (Regot et al. 2014; Kudo et al. 2018).
+  columns to the export, and writes `<base>_<channel>_cn_ratio.csv`. For a
+  translocation reporter such as ERK-KTR, a high C/N (low N/C) indicates active
+  signalling driving the reporter out of the nucleus, per the ring/annulus
+  convention (Regot et al. 2014; Kudo et al. 2018).
   When a whole-cell mask is loaded, a second cytoplasm estimate is added next to
   the ring, never in its place: the paired cell minus every nucleus, giving
   `<channel>_cytocell_*` statistics and `<channel>_cn_ratio_cellmask` /
   `<channel>_cn_ratio_cellmask_mean`. Ring and cell mask sample different
   cytoplasm (a thin perinuclear band against the whole cell), so compare the two
   ratios on your data before adopting either.
-- **Measure 53BP1 nuclear texture (nucleus channel → features)** — for the
-  selected **Nucleus channel**, computes nuclear median intensity, its standard
-  deviation and coefficient of variation, plus the Haralick texture set, as a
-  proxy for DNA-damage (53BP1) foci graininess: a more textured (grainier)
-  nucleus indicates more/brighter foci than a uniformly diffuse one. Writes
-  `<base>_53bp1.csv`.
+- **Measure nuclear texture** — for the selected **Nucleus channel**, computes
+  nuclear median intensity, its standard deviation and coefficient of variation,
+  plus the Haralick texture set. For a foci marker such as 53BP1, a more
+  textured (grainier) nucleus indicates more/brighter foci than a uniformly
+  diffuse one. Writes `<base>_<channel>_nuclear_texture.csv`.
 
 Both buttons accumulate their result in memory and merge it into
 `<base>_features.csv` on the next **SAVE ALL**; they do not write to the main
@@ -1193,7 +1205,7 @@ Everything is added to the experiment folder itself (or to an older
 | `lineage_review.json` | Which lineages (by root) you marked reviewed. |
 | `cell_validation.json` | Which individual cells you confirmed in a validation sample. |
 | `triage_review.json` | Which triage-queue cells you ticked off as triaged. |
-| `exports/<base>_*.csv` | Derived tables. On SAVE ALL: `validated_cells`, `features`, `windows`, `summary` (each also as a `_validated` copy), plus `fluorescence` when a channel is marked "measure". Written immediately by their buttons: `erk_ktr`, `53bp1` (see Fluorescence channels & features). |
+| `exports/<base>_*.csv` | Derived tables. On SAVE ALL: `validated_cells`, `features`, `windows`, `summary` (each also as a `_validated` copy), plus `fluorescence` when a channel is marked "measure". Written immediately by their buttons: `<channel>_cn_ratio`, `<channel>_nuclear_texture` (see Fluorescence channels & features). |
 
 The saved CSV uses the internal schema (`track_id`, `frame`, `pos_x`, `pos_y`,
 `outcome`, `parent_id`, `continuous_label`, `treatment`, `at_border`, `area_px`)

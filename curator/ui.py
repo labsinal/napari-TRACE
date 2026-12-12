@@ -54,7 +54,7 @@ from .triage_review import TriageReview
 from .dialogs import TreatmentDialog, ask_stack_or_folder
 from .tree_plot import lineage_tree_figure
 from .ui_panels import (DiagnosticsDialog, RelinkDialog, GapFillDialog,
-                        CellPairingDialog, CellNucleiDialog,
+                        CellPairingDialog, CellNucleiDialog, CellTimelineDialog,
                         TriageDialog, SwapDialog,
                         LineageEditorDialog, CompareCellDialog)
 from .validation_dialog import ValidationDialog
@@ -2064,8 +2064,8 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             show_error(f"Ring preview failed: {exc}")
     btn_ring_preview.clicked.connect(_ring_preview)
 
-    btn_erk = PushButton(text="Compute ERK-KTR C/N")
-    btn_53bp1 = PushButton(text="Measure 53BP1 nuclear texture")
+    btn_erk = PushButton(text="Compute C/N ratio")
+    btn_53bp1 = PushButton(text="Measure nuclear texture")
 
     def _erk_ktr():
         name = cyto_channel.value
@@ -2093,14 +2093,14 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         extra_feature_tables.append(keep)
         import os
         out_dir, base = _exports_dir_and_base()
-        keep.to_csv(os.path.join(out_dir, f"{base}_erk_ktr.csv"), index=False)
+        keep.to_csv(os.path.join(out_dir, f"{base}_{name}_cn_ratio.csv"), index=False)
         try:
             fig = stats.custom_plot(keep, "frame", col, group_by="track_id",
                                     kind="line", show_legend=False)
             stats.show(fig)
         except Exception:
             pass
-        show_info(f"ERK-KTR C/N computed for {keep['track_id'].nunique()} cells; "
+        show_info(f"C/N ratio of '{name}' computed for {keep['track_id'].nunique()} cells; "
                   f"added to next export.")
     btn_erk.clicked.connect(_erk_ktr)
 
@@ -2132,13 +2132,14 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         extra_feature_tables.append(merged)
         import os
         out_dir, base = _exports_dir_and_base()
-        merged.to_csv(os.path.join(out_dir, f"{base}_53bp1.csv"), index=False)
-        show_info(f"53BP1 texture computed for {merged['track_id'].nunique()} cells; "
+        merged.to_csv(os.path.join(out_dir, f"{base}_{name}_nuclear_texture.csv"), index=False)
+        show_info(f"Nuclear texture of '{name}' computed for {merged['track_id'].nunique()} cells; "
                   f"added to next export.")
     btn_53bp1.clicked.connect(_dsb_53bp1)
 
     btn_nma = PushButton(text="Plot NMA")
     btn_compare = PushButton(text="Compare cell [A] vs dataset")
+    btn_timeline = PushButton(text="Cell [A] over time")
 
     btn_stats_lifetime = PushButton(text="Lifetime")
     btn_stats_migration = PushButton(text="Migration")
@@ -2380,6 +2381,51 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
+
+    # ---- one cell over time: follows [A], the current frame and every edit ----
+    def _timeline_table(tid):
+        cl = cell_mask["layer"]
+        return analysis.track_timeline(
+            state.df, state.mask, tid, extra_tables=extra_feature_tables,
+            cell_stack=None if cl is None else cl.data)
+
+    def _timeline_dlg():
+        dlg = open_dialogs.get("timeline")
+        return dlg if dlg is not None and dlg.isVisible() else None
+
+    @btn_timeline.clicked.connect
+    def _open_timeline():
+        a = int(id_a_input.value or 0)
+        if a <= 0:
+            return show_error("Put a cell ID in [A] first.")
+        if not (state.df[COL_TRACK] == a).any():
+            return show_error(f"Cell {a} is not in the table.")
+        dlg = CellTimelineDialog(None, a, _timeline_table, jump_to)
+        open_dialogs["timeline"] = dlg
+        dlg.set_frame(current_frame())
+        dlg.show()
+        dlg.raise_()
+
+    def _timeline_follow_a(value):
+        dlg = _timeline_dlg()
+        if dlg is not None and value and int(value) != dlg.tid \
+                and (state.df[COL_TRACK] == int(value)).any():
+            dlg.show_cell(int(value))
+            dlg.set_frame(current_frame())
+    id_a_input.changed.connect(_timeline_follow_a)
+
+    def _timeline_after_edit(action, ids, message):
+        dlg = _timeline_dlg()
+        if dlg is not None and (state.df[COL_TRACK] == dlg.tid).any():
+            dlg.show_cell(dlg.tid)
+            dlg.set_frame(current_frame())
+    action_hooks.append(_timeline_after_edit)
+
+    def _timeline_frame(event=None):
+        dlg = _timeline_dlg()
+        if dlg is not None:
+            dlg.set_frame(current_frame())
+    viewer.dims.events.current_step.connect(_timeline_frame)
 
     @btn_traj.clicked.connect
     def _traj():
@@ -2628,7 +2674,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
 
     stats_sections = [
         _section("QUICK STATISTICS",
-                 [btn_nma, btn_compare, btn_stats_lifetime, btn_stats_migration,
+                 [btn_nma, btn_compare, btn_timeline, btn_stats_lifetime, btn_stats_migration,
                   btn_stats_motility, btn_stats_area, btn_stats_growth,
                   btn_stats_outcomes, btn_stats_division, btn_stats_msd,
                   btn_stats_export]),

@@ -40,9 +40,10 @@ def test_dots_sit_at_birth_and_colour_is_life():
     # end marks: arrow for 8 (still there at frame 99), bar for 5 (left the
     # field), X for 3 (died), square for 6 (senescent), plus for 7 (old label),
     # none for the dividing 1, 2 and 4
+    # (half a frame past the last appearance, so a dot never hides under its mark)
     marks = [list(c.get_offsets()[:, 1]) for c in ax.collections[3:8]]
-    assert marks == [[99.0], [44.0], [14.0], [79.0], [69.0]], marks
-    assert len(ax.get_legend().get_texts()) == 5
+    assert marks == [[99.5], [44.5], [14.5], [79.5], [69.5]], marks
+    assert len(fig.legends[0].get_texts()) == 5
     return fig
 
 

@@ -16,6 +16,7 @@ import numpy as np
 from qtpy.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QListWidget, QListWidgetItem,
     QLabel, QPushButton, QTabWidget, QWidget, QSpinBox, QComboBox,
+    QTableWidget, QTableWidgetItem, QSplitter, QFileDialog,
 )
 from qtpy.QtCore import Qt
 
@@ -335,6 +336,111 @@ class CellNucleiDialog(QDialog):
 
     def _attach(self):
         self._run("attach", self.id_spin.value())
+
+
+class CellTimelineDialog(QDialog):
+    """One cell over time: a table (one row per frame) and a line plot.
+
+    ``build_cb(tid)`` returns the per-frame DataFrame (analysis.track_timeline);
+    the dialog only displays it. ``show_cell`` reloads it (new [A] or an edit),
+    ``set_frame`` moves the marker of the current frame. Clicking a row jumps.
+    """
+
+    def __init__(self, parent, tid, build_cb, jump_cb):
+        super().__init__(parent)
+        self.build_cb, self.jump_cb = build_cb, jump_cb
+        self.tid, self.df, self.frame = 0, None, None
+        self.resize(980, 720)
+        v = QVBoxLayout(self)
+        top = QHBoxLayout()
+        self.header = QLabel("")
+        top.addWidget(self.header, 1)
+        top.addWidget(QLabel("Plot:"))
+        self.col = QComboBox()
+        self.col.currentTextChanged.connect(lambda _t: self._plot())
+        top.addWidget(self.col)
+        b_csv = QPushButton("Save CSV")
+        b_csv.clicked.connect(self._save)
+        top.addWidget(b_csv)
+        v.addLayout(top)
+        split = QSplitter(Qt.Vertical)
+        self.fig = Figure(figsize=(9, 3))
+        self.ax = self.fig.add_subplot(111)
+        self.canvas = FigureCanvas(self.fig)
+        split.addWidget(self.canvas)
+        self.table = QTableWidget()
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.cellClicked.connect(self._row_clicked)
+        split.addWidget(self.table)
+        v.addWidget(split)
+        self.show_cell(tid)
+
+    def show_cell(self, tid):
+        self.tid = int(tid)
+        self.setWindowTitle(f"Cell {self.tid} over time")
+        self.df = self.build_cb(self.tid)
+        df = self.df
+        self.header.setText(f"Cell {self.tid}: {len(df)} frames"
+                            + (f" ({int(df['interpolated'].astype(bool).sum())} gap-filled)"
+                               if "interpolated" in df and len(df) else ""))
+        self.table.clear()
+        self.table.setRowCount(len(df))
+        self.table.setColumnCount(len(df.columns))
+        self.table.setHorizontalHeaderLabels([str(c) for c in df.columns])
+        for i, row in enumerate(df.itertuples(index=False)):
+            for j, val in enumerate(row):
+                txt = (f"{val:.4g}" if isinstance(val, (float, np.floating)) and np.isfinite(val)
+                       else "" if isinstance(val, (float, np.floating)) else str(val))
+                self.table.setItem(i, j, QTableWidgetItem(txt))
+        numeric = [c for c in df.columns if c not in (COL_TRACK, COL_FRAME)
+                   and np.issubdtype(df[c].dtype, np.number) and df[c].notna().any()]
+        keep = self.col.currentText()
+        self.col.blockSignals(True)
+        self.col.clear()
+        self.col.addItems(numeric)
+        if keep in numeric:
+            self.col.setCurrentText(keep)
+        elif "nii" in numeric:
+            self.col.setCurrentText("nii")
+        self.col.blockSignals(False)
+        self._plot()
+
+    def set_frame(self, frame):
+        self.frame = int(frame)
+        self._plot()
+        hit = np.flatnonzero(self.df[COL_FRAME].to_numpy() == self.frame) if len(self.df) else []
+        if len(hit):
+            self.table.selectRow(int(hit[0]))
+
+    def _plot(self):
+        ax, df, c = self.ax, self.df, self.col.currentText()
+        ax.clear()
+        if df is not None and c and c in df:
+            x, y = df[COL_FRAME].to_numpy(), df[c].to_numpy(dtype=float)
+            ax.plot(x, y, "-", color="#4C72B0", lw=1.5)
+            gap = (df["interpolated"].astype(bool).to_numpy() if "interpolated" in df
+                   else np.zeros(len(df), bool))
+            ax.plot(x[~gap], y[~gap], "o", color="#4C72B0", ms=4)
+            ax.plot(x[gap], y[gap], "o", mfc="white", mec="#4C72B0", ms=4,
+                    label="gap-filled" if gap.any() else None)
+            if self.frame is not None:
+                ax.axvline(self.frame, color="#C44E52", lw=1, ls="--", label="current frame")
+            ax.set_xlabel("frame")
+            ax.set_ylabel(c)
+            if ax.get_legend_handles_labels()[0]:
+                ax.legend(frameon=False, fontsize=8)
+        self.fig.tight_layout()
+        self.canvas.draw_idle()
+
+    def _row_clicked(self, row, _col):
+        self.jump_cb(int(self.df[COL_FRAME].iloc[row]), self.tid)
+
+    def _save(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Save cell table",
+                                              f"cell_{self.tid}_over_time.csv", "CSV (*.csv)")
+        if path:
+            self.df.to_csv(path, index=False)
 
 
 class RelinkDialog(QDialog):

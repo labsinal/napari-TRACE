@@ -200,6 +200,25 @@ def main():
     press("Control-Z"); press("Control-Z")              # undo re-pair, then the edit
     d = state.df.set_index(["frame", "track_id"])
     assert all(d.loc[(f, 3), "cell_label"] == 2 for f in range(T)), "Ctrl+Z did not undo the edit"
+    # -- one cell over time: nucleus + cell shape per frame, follows [A] and frame
+    for sb in QApplication.allWidgets():
+        if type(sb).__name__ == "QLargeIntSpinBox" and sb.maximum() == 2_000_000_000:
+            sb.setValue(1)
+            break
+    _click("Cell [A] over time")
+    tl = [w for w in QApplication.topLevelWidgets()
+          if w.windowTitle() == "Cell 1 over time"][0]
+    assert tl.table.rowCount() == T and {"nii", "cell_cii"} <= set(tl.df.columns)
+    assert tl.df["cell_cii"].notna().all()
+    viewer.dims.set_current_step(0, 2)
+    assert tl.frame == 2 and tl.table.currentRow() == 2
+    tl._row_clicked(0, 0)
+    assert viewer.dims.current_step[0] == 0
+    for sb in QApplication.allWidgets():
+        if type(sb).__name__ == "QLargeIntSpinBox" and sb.maximum() == 2_000_000_000:
+            sb.setValue(4)
+            break
+    assert tl.windowTitle() == "Cell 4 over time" and "cell_cii" not in tl.df   # no cell
     viewer.close()
     print("UI SMOKE OK", work)
 
