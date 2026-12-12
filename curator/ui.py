@@ -110,14 +110,37 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     cell_mask = {"layer": None, "path": None}
 
     def _add_cell_layer(arr):
-        """Whole-cell mask drawn as yellow outlines: paired cells share the
-        nucleus' ID, so with napari's per-ID colours both masks would look the
-        same; one fixed colour and contours show where each one ends."""
-        from napari.utils.colormaps import CyclicLabelColormap
-        L = viewer.add_labels(arr, name=LAYER_CELL, opacity=0.9)
-        L.colormap = CyclicLabelColormap(colors=[[0, 0, 0, 0], [1, 1, 0, 1]])
-        L.contour = 2
-        return L
+        return viewer.add_labels(arr, name=LAYER_CELL, opacity=0.35)
+
+    _CELL_XRAY = LAYER_CELL + "_focus"
+    cell_focus = {"hid": False}
+
+    def _cell_focus(ids=None):
+        """Mirror the nucleus focus on the whole-cell layer. After pairing a
+        cell carries its nucleus' track_id, so the same IDs select it.
+        ids None = show everything; one ID = napari's show_selected_label;
+        several = an x-ray layer holding only those cells."""
+        L = cell_mask["layer"]
+        if L is None:
+            return
+        many = ids is not None and len(ids) != 1
+        L.show_selected_label = ids is not None and not many
+        if L.show_selected_label:
+            L.selected_label = int(ids[0])
+        if many:
+            xray = np.where(np.isin(L.data, list(ids)), L.data, 0)
+            if _CELL_XRAY in viewer.layers:
+                viewer.layers[_CELL_XRAY].data = xray
+                viewer.layers[_CELL_XRAY].visible = True
+            else:
+                viewer.add_labels(xray, name=_CELL_XRAY, opacity=0.35)
+            if L.visible:
+                L.visible, cell_focus["hid"] = False, True
+            return
+        if _CELL_XRAY in viewer.layers:
+            viewer.layers[_CELL_XRAY].visible = False
+        if cell_focus["hid"]:   # only undo what focus did, not the user's own toggle
+            L.visible, cell_focus["hid"] = True, False
     _cell_meta = _dio_cell.read_meta(work_dir).get("cell_mask") or {}
     if _cell_meta.get("file"):
         _cp = os.path.join(work_dir, _cell_meta["file"])
@@ -368,12 +391,14 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                 viewer.layers[LAYER_XRAY].visible = True
             else:
                 viewer.add_labels(xray, name=LAYER_XRAY, opacity=0.7)
+            _cell_focus(fam_ids)
         elif focus_active["on"]:
             dv = dv[dv[COL_TRACK] == id_a_input.value]
             labels_layer.show_selected_label = True
             labels_layer.visible = True
             if LAYER_XRAY in viewer.layers:
                 viewer.layers[LAYER_XRAY].visible = False
+            _cell_focus([id_a_input.value])
         else:
             labels_layer.show_selected_label = False
             target = {FILTER_MITOSIS: OUTCOME_MITOSIS, FILTER_EXIT: OUTCOME_EXIT,
@@ -390,10 +415,12 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                     viewer.layers[LAYER_XRAY].visible = True
                 else:
                     viewer.add_labels(xray, name=LAYER_XRAY, opacity=0.7)
+                _cell_focus(ids)
             else:
                 labels_layer.visible = True
                 if LAYER_XRAY in viewer.layers:
                     viewer.layers[LAYER_XRAY].visible = False
+                _cell_focus(None)
 
         if dv.empty:
             if LAYER_TRACKS in viewer.layers:

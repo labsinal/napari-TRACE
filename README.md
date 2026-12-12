@@ -181,7 +181,7 @@ pip show napari-TRACE
 Every launch also prints one line naming the versions actually in use:
 
 ```text
-napari-TRACE 0.11.0 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
+napari-TRACE 0.11.1 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
 ```
 
 Keep that line with your results. Shape and texture features are computed
@@ -709,9 +709,9 @@ Both live in collapsed sections of the panel.
   (matched to the movie frames by file name, like extra channels) or a single
   stack, checks that its shape equals the nucleus mask, and copies it into the
   working folder. It is reloaded automatically when the session is reopened.
-  The cell layer is drawn as **yellow outlines**, one colour for every cell, so
-  it stays distinct from the filled, per-ID coloured nuclei even when a cell
-  and its nucleus share the same ID.
+  **Focus mode, lineage focus and the flag x-ray** also apply to the cell layer:
+  only the cells carrying the focused track IDs stay visible. This relies on the
+  cell having its nucleus' ID, so run the pairing first.
 - **Minimum nucleus fraction** sets the pairing rule (see Core concepts).
 - **Pair nuclei <-> cells and review** first repaints the cell layer: each
   paired cell takes its nucleus' `track_id` in every frame where it is paired,

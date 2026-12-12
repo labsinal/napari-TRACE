@@ -88,7 +88,6 @@ def main():
            if w.windowTitle().startswith("Nucleus <-> cell")][0]
     assert dlg.lst.count() == T * 3, dlg.lst.count()
     C = viewer.layers["whole_cell_mask"]
-    assert C.contour > 0 and tuple(C.colormap.map(np.array([1], np.uint32))[0][:3]) == (1, 1, 0)
     raw = tifffile.imread(os.path.join(work, "wc.tif"))
     assert (C.data[:, 10, 10] == 1).all(), "paired cell 7 did not take nucleus ID 1"
     assert (C.data[raw == 0] == 0).all() and (C.data[raw > 0] > 0).all()
@@ -96,6 +95,24 @@ def main():
     viewer.window._qt_viewer._key_map_handler.press_key("Control-Z")
     assert (C.data == raw).all(), "Ctrl+Z did not restore the cell IDs"
     _click("Pair nuclei <-> cells")
+
+    # -- focus modes carry the cell layer along (same track IDs after pairing)
+
+    for sb in QApplication.allWidgets():
+        if type(sb).__name__ == "QLargeIntSpinBox" and sb.maximum() == 2_000_000_000:
+            sb.setValue(1)                               # ID [A] (and [B])
+    _click("Focus mode: OFF")
+    assert C.show_selected_label and C.selected_label == 1, "focus skipped the cell layer"
+    _click("Focus mode: ON")
+    assert not C.show_selected_label and C.visible
+    state.df.loc[state.df["track_id"] == 2, "parent_id"] = 1   # family {1, 2}
+    _click("Lineage focus: OFF")
+    X = viewer.layers["whole_cell_mask_focus"]
+    assert X.visible and not C.visible
+    assert set(np.unique(X.data)) == {0, 1}, "cell x-ray must hold only the family"
+    _click("Lineage focus: ON")
+    assert C.visible and not X.visible
+    state.df.loc[state.df["track_id"] == 2, "parent_id"] = -1
 
     # -- save
     _click("SAVE ALL")
