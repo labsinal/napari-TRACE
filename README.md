@@ -181,7 +181,7 @@ pip show napari-TRACE
 Every launch also prints one line naming the versions actually in use:
 
 ```text
-napari-TRACE 0.13.1 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
+napari-TRACE 0.13.2 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
 ```
 
 Keep that line with your results. Shape and texture features are computed
@@ -504,8 +504,8 @@ quarantine range once quarantined IDs exist.
 
 | Key | Action |
 |---|---|
-| `Shift` + click | Set **[A]** (target / mother) |
-| `Ctrl` + click | Set **[B]** (destination / daughter) |
+| `Shift` + click | Set **[A]** (target / mother); on a whole-cell mask, the nucleus linked to that cell |
+| `Ctrl` + click | Set **[B]** (destination / daughter); on a whole-cell mask, the nucleus linked to that cell |
 | `d` | Flag **[A]** as Mitosis (division) |
 | `w` | Flag **[A]** as Exit (left the field) |
 | `k` | Flag **[A]** as Death |
@@ -999,7 +999,9 @@ The **Statistics** tab. All figures open in separate matplotlib windows.
   under it, or click a row to move the movie through the cell's frames, so the
   image changes together with the plot; with **Follow cell** on (default) the
   view stays centred on the cell. The window follows a new [A], the current
-  frame and every edit. **Save CSV**
+  frame and every edit. **Focus** turns the viewer's focus mode on for that
+  cell (only its mask, ID and track are shown) and stays in step with the Focus
+  mode button. **Save CSV**
   writes the table of that cell. Speed, MSD and other whole-trajectory measures
   stay in the exports.
 

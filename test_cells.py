@@ -176,6 +176,17 @@ def test_cytoplasm_of_a_multinucleated_cell():
     assert df.loc[8, "erk_cn_ratio_cellmask"] == 0.5
 
 
+def test_nucleus_of_a_clicked_cell():
+    df = pd.DataFrame({"frame": [0, 0, 0, 1], "track_id": [2, 3, 4, 2],
+                       "cell_label": [2, 2, 0, 0], "cell_link": "auto"})
+    assert cells.nucleus_of_cell(df, 0, 2) == 2          # multinucleated: smallest
+    assert cells.nucleus_of_cell(df, 1, 2) == 0          # not linked in frame 1
+    assert cells.nucleus_of_cell(df, 0, cells.CELL_UNPAIRED_BASE + 1) == 0
+    old = df.drop(columns=["cell_label", "cell_link"])   # no pairing stored yet
+    assert cells.nucleus_of_cell(old, 0, 3) == 3          # cell named after its nucleus
+    assert cells.nucleus_of_cell(old, 0, 77) == 0
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

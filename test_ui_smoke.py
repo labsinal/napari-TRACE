@@ -8,6 +8,7 @@ key resolution (mask layer active).
 import json
 import os
 import tempfile
+from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -43,6 +44,14 @@ def _session(work, T=4, H=64, W=96, cell=True):
     with open(os.path.join(work, "curator_meta.json"), "w") as fh:
         json.dump(meta, fh)
     return csv, mask_path, T
+
+
+def _button(prefix):
+    from qtpy.QtWidgets import QApplication, QPushButton
+    for w in QApplication.allWidgets():
+        if isinstance(w, QPushButton) and w.text().startswith(prefix):
+            return SimpleNamespace(text=w.text())
+    raise AssertionError(f"button {prefix!r} not found")
 
 
 def _click(prefix):
@@ -225,6 +234,22 @@ def main():
     tl._scrub(SimpleNamespace(inaxes=tl.ax, xdata=3.0, name="motion_notify_event", button=None))
     assert viewer.dims.current_step[0] == 1, "moving without the button pressed must not scrub"
     assert list(tl._vline.get_xdata()) == [1, 1]
+    # Focus box = the viewer's focus mode on this cell, both ways
+    tl.focus.setChecked(True)
+    assert _button("Focus mode: ON").text.startswith("Focus mode: ON (ID 1)")
+    _click("Focus mode: ON")                            # turned off from the panel
+    assert not tl.focus.isChecked()
+    # Shift/Ctrl+click on the cytoplasm gives the nucleus linked to that cell
+    on_click = [cb for cb in viewer.mouse_drag_callbacks if cb.__name__ == "on_click"][0]
+    ida = idb = None
+    for sb in QApplication.allWidgets():
+        if type(sb).__name__ == "QLargeIntSpinBox" and sb.maximum() == 2_000_000_000:
+            ida, idb = (sb, idb) if ida is None else (ida, sb)
+    on_click(viewer, SimpleNamespace(modifiers=["Shift"], position=(1, 5, 5)))
+    on_click(viewer, SimpleNamespace(modifiers=["Control"], position=(1, 5, 50)))
+    assert {ida.value(), idb.value()} == {1, 2}, (ida.value(), idb.value())   # 2 = multinucleated
+    on_click(viewer, SimpleNamespace(modifiers=["Shift"], position=(1, 45, 10)))   # orphan cell
+    assert 0 in {ida.value(), idb.value()}
     for sb in QApplication.allWidgets():
         if type(sb).__name__ == "QLargeIntSpinBox" and sb.maximum() == 2_000_000_000:
             sb.setValue(4)                 # [A] and [B] alike: Qt's order varies

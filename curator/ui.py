@@ -643,6 +643,14 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             if (0 <= coords[0] < d.shape[0] and 0 <= coords[1] < d.shape[1]
                     and 0 <= coords[2] < d.shape[2]):
                 cid = int(d[coords])
+                C = cell_mask["layer"]
+                if cid == 0 and C is not None:
+                    # outside the nucleus, on its whole-cell mask: take the
+                    # nucleus linked to that cell
+                    c = int(C.data[coords])
+                    cid = cells_mod.nucleus_of_cell(state.df, coords[0], c)
+                    if c and not cid:
+                        show_info(f"Cell {c} has no paired nucleus in this frame.")
                 if "Shift" in event.modifiers:
                     id_a_input.value = cid
                     show_info(f"ID [A]: {cid}")
@@ -875,6 +883,9 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             focus_active["on"] = False
             btn_focus.text = "Focus mode: OFF  [f]"
         update_visuals()
+        tl = open_dialogs.get("timeline")      # keep its Focus box in step
+        if tl is not None and tl.isVisible():
+            tl.set_focus(focus_active["on"])
 
     @id_a_input.changed.connect
     def _id_a_changed(value):
@@ -2402,7 +2413,13 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             return show_error(f"Cell {a} is not in the table.")
         def _center(y, x):
             viewer.camera.center = (y, x)
-        dlg = CellTimelineDialog(None, a, _timeline_table, jump_to, _center)
+        def _focus_cell(on, tid):
+            if on:
+                id_a_input.value = int(tid)
+            if bool(on) != focus_active["on"]:
+                _focus()
+        dlg = CellTimelineDialog(None, a, _timeline_table, jump_to, _center, _focus_cell)
+        dlg.set_focus(focus_active["on"])
         open_dialogs["timeline"] = dlg
         dlg.set_frame(current_frame())
         dlg.show()

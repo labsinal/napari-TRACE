@@ -158,6 +158,24 @@ def apply_links(df, links):
     return out
 
 
+def nucleus_of_cell(df, frame, cell_label):
+    """Track ID of the nucleus linked to a cell in one frame (0 if none).
+
+    Used to Shift/Ctrl+click a cell: a multinucleated cell gives its smallest
+    nucleus, which is also the cell's own ID. Before any pairing stored the
+    links, a cell named after a nucleus present in that frame gives that nucleus.
+    """
+    from .config import COL_TRACK, COL_FRAME
+    c = int(cell_label)
+    if c <= 0 or c >= CELL_UNPAIRED_BASE:
+        return 0
+    here = df[df[COL_FRAME] == int(frame)]
+    if COL_CELL_LINK in df.columns and "cell_label" in df.columns:
+        ids = here.loc[here["cell_label"] == c, COL_TRACK]
+        return int(ids.min()) if len(ids) else 0
+    return c if (here[COL_TRACK] == c).any() else 0
+
+
 def links_dict(links):
     """{(frame, track_id): cell_label} from a links table (for fluorescence)."""
     return {(int(f), int(t)): int(c) for f, t, c in

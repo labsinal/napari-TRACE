@@ -346,11 +346,13 @@ class CellTimelineDialog(QDialog):
     ``set_frame`` moves the marker of the current frame. Clicking a row, the
     slider, or clicking/dragging on the plot moves the movie to that frame; with
     "Follow cell" on, ``center_cb(y, x)`` keeps the cell in the middle of the view.
+    "Focus" calls ``focus_cb(on, tid)``: the viewer's focus mode on this cell.
     """
 
-    def __init__(self, parent, tid, build_cb, jump_cb, center_cb=None):
+    def __init__(self, parent, tid, build_cb, jump_cb, center_cb=None, focus_cb=None):
         super().__init__(parent)
         self.build_cb, self.jump_cb, self.center_cb = build_cb, jump_cb, center_cb
+        self.focus_cb = focus_cb
         self.tid, self.df, self.frame, self._vline = 0, None, None, None
         self.resize(980, 720)
         v = QVBoxLayout(self)
@@ -364,6 +366,10 @@ class CellTimelineDialog(QDialog):
         self.follow = QCheckBox("Follow cell")
         self.follow.setChecked(True)
         top.addWidget(self.follow)
+        self.focus = QCheckBox("Focus")
+        self.focus.toggled.connect(
+            lambda on: self.focus_cb(on, self.tid) if self.focus_cb else None)
+        top.addWidget(self.focus)
         b_csv = QPushButton("Save CSV")
         b_csv.clicked.connect(self._save)
         top.addWidget(b_csv)
@@ -423,6 +429,12 @@ class CellTimelineDialog(QDialog):
             self.col.setCurrentText("nii")
         self.col.blockSignals(False)
         self._plot()
+
+    def set_focus(self, on):
+        """Reflect the viewer's focus mode without triggering it again."""
+        self.focus.blockSignals(True)
+        self.focus.setChecked(bool(on))
+        self.focus.blockSignals(False)
 
     def set_frame(self, frame):
         """Follow the movie: move the marker (no full redraw), the slider, the row."""
