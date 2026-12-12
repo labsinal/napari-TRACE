@@ -87,6 +87,15 @@ def main():
     dlg = [w for w in QApplication.topLevelWidgets()
            if w.windowTitle().startswith("Nucleus <-> cell")][0]
     assert dlg.lst.count() == T * 3, dlg.lst.count()
+    C = viewer.layers["whole_cell_mask"]
+    assert C.contour > 0 and tuple(C.colormap.map(np.array([1], np.uint32))[0][:3]) == (1, 1, 0)
+    raw = tifffile.imread(os.path.join(work, "wc.tif"))
+    assert (C.data[:, 10, 10] == 1).all(), "paired cell 7 did not take nucleus ID 1"
+    assert (C.data[raw == 0] == 0).all() and (C.data[raw > 0] > 0).all()
+    viewer.layers.selection.active = C
+    viewer.window._qt_viewer._key_map_handler.press_key("Control-Z")
+    assert (C.data == raw).all(), "Ctrl+Z did not restore the cell IDs"
+    _click("Pair nuclei <-> cells")
 
     # -- save
     _click("SAVE ALL")

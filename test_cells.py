@@ -117,6 +117,19 @@ def test_cytoplasm_from_cell_mask():
     assert "erk_cn_ratio" in df          # ring columns untouched
 
 
+def test_relabel_round_trip():
+    nuc = np.zeros((2, 20, 30), np.uint32)
+    cel = np.zeros((2, 20, 30), np.uint32)
+    nuc[:, 2:5, 2:5] = 9; cel[0, 0:8, 0:8] = 40; cel[1, 0:8, 0:8] = 55   # paired, ID drifts
+    nuc[:, 2:5, 12:15] = 3; nuc[:, 2:5, 16:19] = 4; cel[:, 0:8, 10:20] = 41  # conflict
+    cel[:, 12:18, 22:28] = 77                                            # orphan
+    new, maps = cells.relabel_cells(nuc, cel, return_maps=True)
+    assert (new[:, 0, 0] == 9).all(), "paired cell must carry the nucleus ID in every frame"
+    back = new.copy()
+    cells.undo_relabel(back, maps)
+    assert (back == cel).all()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

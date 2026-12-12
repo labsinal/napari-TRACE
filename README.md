@@ -181,7 +181,7 @@ pip show napari-TRACE
 Every launch also prints one line naming the versions actually in use:
 
 ```text
-napari-TRACE 0.10.0 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
+napari-TRACE 0.11.0 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
 ```
 
 Keep that line with your results. Shape and texture features are computed
@@ -709,8 +709,17 @@ Both live in collapsed sections of the panel.
   (matched to the movie frames by file name, like extra channels) or a single
   stack, checks that its shape equals the nucleus mask, and copies it into the
   working folder. It is reloaded automatically when the session is reopened.
+  The cell layer is drawn as **yellow outlines**, one colour for every cell, so
+  it stays distinct from the filled, per-ID coloured nuclei even when a cell
+  and its nucleus share the same ID.
 - **Minimum nucleus fraction** sets the pairing rule (see Core concepts).
-- **Pair nuclei <-> cells and review** opens a list of conflicts (marked when
+- **Pair nuclei <-> cells and review** first repaints the cell layer: each
+  paired cell takes its nucleus' `track_id` in every frame where it is paired,
+  so a cell paired for the whole movie keeps one constant ID. In a frame where
+  it is not paired (conflict, or too little of the nucleus inside it) it gets a
+  temporary ID from 3,500,000,000 upwards, renumbered on each pairing, so the
+  problem stays visible. One Ctrl+Z puts the previous cell IDs back. It then
+  opens a list of conflicts (marked when
   they sit near a division), unpaired nuclei and orphan cells, with counts and
   the paired fraction per frame. Double-click jumps to that frame and nucleus
   and selects the cell's label on the cell layer, ready to repaint. Repaint the cell layer, then run the review again: pairing is

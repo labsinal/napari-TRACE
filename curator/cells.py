@@ -98,13 +98,16 @@ def pair_stack(nuc_stack, cell_stack, min_frac=0.5):
             pd.DataFrame(orows, columns=["frame", "cell_label"]))
 
 
-def relabel_cells(nuc_stack, cell_stack, min_frac=0.5):
+def relabel_cells(nuc_stack, cell_stack, min_frac=0.5, return_maps=False):
     """Cell stack with each paired cell painted with its nucleus' track_id.
 
     Every other cell (orphan or contested) is kept, moved to
     CELL_UNPAIRED_BASE + 1..k within its frame. Nothing is deleted.
+    With ``return_maps`` also returns, per frame, ``(old_ids, new_ids)``: the
+    mapping is one-to-one, so ``undo_relabel`` can revert it without a copy.
     """
     out = np.zeros(np.shape(cell_stack), dtype=np.uint32)
+    maps = []
     for f in range(len(cell_stack)):
         plane = np.asarray(cell_stack[f])
         pairs, _ = pair_frame(nuc_stack[f], plane, min_frac)
@@ -121,7 +124,16 @@ def relabel_cells(nuc_stack, cell_stack, min_frac=0.5):
                 k += 1
                 new[i] = CELL_UNPAIRED_BASE + k
         out[f] = new[inv.reshape(plane.shape)]
-    return out
+        maps.append((uniq.astype(np.uint32), new))
+    return (out, maps) if return_maps else out
+
+
+def undo_relabel(cell_stack, maps):
+    """Put the original cell IDs back in place (inverse of ``relabel_cells``)."""
+    for f, (old, new) in enumerate(maps):
+        order = np.argsort(new)
+        idx = np.searchsorted(new[order], cell_stack[f])
+        cell_stack[f] = old[order][np.clip(idx, 0, len(new) - 1)]
 
 
 def cell_table(nuc_stack, cell_stack, min_frac=0.5, relabelled=None):

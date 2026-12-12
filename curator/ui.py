@@ -12,6 +12,7 @@ and presentation only. It is imported only inside the napari environment.
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -107,13 +108,22 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     # stored, so the nucleus curation ops never have to know this layer exists.
     from . import data_io as _dio_cell
     cell_mask = {"layer": None, "path": None}
+
+    def _add_cell_layer(arr):
+        """Whole-cell mask drawn as yellow outlines: paired cells share the
+        nucleus' ID, so with napari's per-ID colours both masks would look the
+        same; one fixed colour and contours show where each one ends."""
+        from napari.utils.colormaps import CyclicLabelColormap
+        L = viewer.add_labels(arr, name=LAYER_CELL, opacity=0.9)
+        L.colormap = CyclicLabelColormap(colors=[[0, 0, 0, 0], [1, 1, 0, 1]])
+        L.contour = 2
+        return L
     _cell_meta = _dio_cell.read_meta(work_dir).get("cell_mask") or {}
     if _cell_meta.get("file"):
         _cp = os.path.join(work_dir, _cell_meta["file"])
         if os.path.exists(_cp):
             import tifffile as _tf_cell
-            cell_mask["layer"] = viewer.add_labels(
-                _tf_cell.imread(_cp).astype(np.uint32), name=LAYER_CELL, opacity=0.35)
+            cell_mask["layer"] = _add_cell_layer(_tf_cell.imread(_cp).astype(np.uint32))
             cell_mask["path"] = _cp
         else:
             print(f"Recorded whole-cell mask missing, skipping: {_cp}")
@@ -532,7 +542,8 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                     return show_info(f"Undone: {label} (Ctrl+Z).")
             else:
                 who.undo()
-                return show_info(f"Undone: brush edit on '{who.name}' (Ctrl+Z).")
+                what = getattr(who, "undo_label", None) or f"brush edit on '{who.name}'"
+                return show_info(f"Undone: {what} (Ctrl+Z).")
         show_info("Nothing to undo.")
 
     def _no_redo(*_):
@@ -1533,7 +1544,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         if cell_mask["layer"] is not None:
             cell_mask["layer"].data = arr
         else:
-            cell_mask["layer"] = viewer.add_labels(arr, name=LAYER_CELL, opacity=0.35)
+            cell_mask["layer"] = _add_cell_layer(arr)
             _put_on_timeline(cell_mask["layer"])
         cell_mask["path"] = dest
         meta = _dio.read_meta(work_dir)
@@ -1668,6 +1679,18 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         if L is None:
             return show_error("Load a whole-cell mask first.")
         mf = float(cell_min_frac.value)
+        # Paint each paired cell with its nucleus' track_id now (not only on
+        # save); one Ctrl+Z puts the previous cell IDs back.
+        data = L.data
+        new, maps = cells_mod.relabel_cells(state.mask, data, mf, return_maps=True)
+        if not np.array_equal(new, data):
+            data[...] = new
+            L.refresh()
+            undo_order.append(SimpleNamespace(
+                undo=lambda: (cells_mod.undo_relabel(data, maps), L.refresh()),
+                undo_label="cell IDs from pairing"))
+            audit.record("pair_relabel_cells", detail=f"min_frac={mf:g}")
+        del new
         pairs, orphans = cells_mod.pair_stack(state.mask, np.asarray(L.data), mf)
         frac = cells_mod.paired_fraction_per_frame(pairs)
         items = []
