@@ -212,7 +212,7 @@ def gradient_over_time(df, mask, value="area", pixel_size=1.0, frame_interval=1.
         present = set(groups_all)
         # Order the boxes sensibly per grouping; unknown labels go last.
         if group_by in ("final_outcome", "outcome"):
-            preferred = ["Mitosis", "Exit", "Death/Senescence", "Ambiguous", "No outcome"]
+            preferred = list(TRAJ_OUTCOME_COLORS) + ["No outcome"]
         elif group_by == COL_TREATMENT:
             preferred = [TREAT_CONTROL, TREAT_TREATED, TREAT_WASHOUT]
         elif group_by == "is_mitotic":
@@ -343,14 +343,18 @@ def custom_plot(df, x_col, y_col, group_by=None, agg="mean", kind="scatter",
 TRAJ_OUTCOME_COLORS = {
     "Mitosis": "#5BC85B",
     "Exit": "#5B9BD5",
-    "Death/Senescence": "#C44E52",
+    "Death": "#C44E52",
+    "Senescence": "#8172B2",
     "Ambiguous": "#E0A030",
+    "Death/Senescence": "#937860",   # pre-0.12 tables, not yet split
 }
 TRAJ_OUTCOME_LABELS = {
     "Mitosis": "Mitosis",
     "Exit": "Exit",
-    "Death/Senescence": "Death/Senescence",
+    "Death": "Death",
+    "Senescence": "Senescence",
     "Ambiguous": "Ambiguous",
+    "Death/Senescence": "Death/Senescence (old label)",
 }
 _TRAJ_DEFAULT_COLOR = "#9E9E9E"
 
@@ -636,7 +640,7 @@ def trajectories(df, mask=None, mode="timeseries", y_col=None,
     # Legend: one entry per outcome present, plus the TMZ band if drawn.
     from matplotlib.lines import Line2D
     handles = []
-    for oc in ("Mitosis", "Exit", "Death/Senescence", "Ambiguous"):
+    for oc in TRAJ_OUTCOME_COLORS:
         if oc in seen_outcomes:
             handles.append(Line2D([0], [0], color=TRAJ_OUTCOME_COLORS[oc],
                                   lw=2, label=TRAJ_OUTCOME_LABELS[oc]))
@@ -884,7 +888,7 @@ def nma_scatter(df, mask, pixel_size=1.0, treatment_config=None,
     seen = set(outcomes.values())
     handles = [Line2D([0], [0], marker="o", linestyle="", markersize=7,
                       color=TRAJ_OUTCOME_COLORS[o], label=TRAJ_OUTCOME_LABELS[o])
-               for o in ("Mitosis", "Exit", "Death/Senescence", "Ambiguous")
+               for o in TRAJ_OUTCOME_COLORS
                if o in seen]
     if handles:
         ax.legend(handles=handles, title="Outcome", loc="upper right",

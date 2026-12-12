@@ -37,6 +37,7 @@ from . import config
 from .config import (
     COL_TRACK, COL_FRAME, COL_X, COL_Y, COL_OUTCOME, COL_PARENT, COL_TREATMENT,
     OUTCOME_MITOSIS, OUTCOME_EXIT, OUTCOME_DEATH, OUTCOME_AMBIGUOUS,
+    OUTCOME_SENESCENCE, OUTCOME_DEATH_OR_SENESCENCE, FILTER_SENESCENCE,
     FILTER_ALL, FILTER_MITOSIS, FILTER_EXIT, FILTER_DEATH, FILTER_AMBIGUOUS,
     LAYER_RAW, LAYER_MASK, LAYER_TRACKS, LAYER_IDS, LAYER_XRAY, LAYER_CELL,
     MAX_ID_LABELS, MAX_TRACK_VERTICES, SHORT_TAIL_LENGTH,
@@ -53,7 +54,7 @@ from .triage_review import TriageReview
 from .dialogs import TreatmentDialog, ask_stack_or_folder
 from .tree_plot import lineage_tree_figure
 from .ui_panels import (DiagnosticsDialog, RelinkDialog, GapFillDialog,
-                        CellPairingDialog,
+                        CellPairingDialog, CellNucleiDialog,
                         TriageDialog, SwapDialog,
                         LineageEditorDialog, CompareCellDialog)
 from .validation_dialog import ValidationDialog
@@ -123,6 +124,12 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         L = cell_mask["layer"]
         if L is None:
             return
+        if ids is not None and cells_mod.COL_CELL_LINK in state.df.columns:
+            # a nucleus of a multinucleated cell points at a cell named after
+            # another nucleus: follow the stored link, not ID equality. Tables
+            # saved before 0.12 have no cell_link: there ID equality still holds.
+            sel = state.df[state.df[COL_TRACK].isin([int(i) for i in ids])]["cell_label"]
+            ids = sorted({int(c) for c in sel if c > 0})
         many = ids is not None and len(ids) != 1
         L.show_selected_label = ids is not None and not many
         if L.show_selected_label:
@@ -174,6 +181,36 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     # points at the frame folder; every export then uses real hours instead of
     # assuming the stack index is a uniform clock.
     time_axis = {"table": None, "source": ""}
+
+    def _relink_cells(label, edit=None):
+        """Re-pair nuclei and cells (manual links kept), write the links into the
+        table and repaint the cell layer; one Ctrl+Z reverts table and layer.
+        ``edit(df)`` runs on the table first (the cell <-> nuclei window)."""
+        L = cell_mask["layer"]
+        data = L.data
+        state.save_state(frames=[], label=label)          # table only
+        if undo_order and undo_order[-1] is state:
+            undo_order.pop()                              # replaced by the joint entry
+        if edit is not None:
+            edit(state.df)
+        mf = float(cell_min_frac.value)
+        # ponytail: relinks the whole movie on every edit (~6 s for 150 frames of
+        # 1024x1024, 200 cells); relink only the edited frames if that lags.
+        new, links, orphans, maps = cells_mod.link_cells(
+            state.mask, data, mf, cells_mod.manual_links(state.df))
+        state.df = cells_mod.apply_links(state.df, links)
+        data[...] = new
+        L.refresh()
+
+        def _undo():
+            state.undo()
+            cells_mod.undo_relabel(data, maps)
+            L.refresh()
+            update_visuals()
+        undo_order.append(SimpleNamespace(undo=_undo, undo_label=label))
+        audit.record("relink_cells", detail=f"{label}; min_frac={mf:g}")
+        update_visuals()
+        return links, orphans
 
     def _image_layer_choices(widget=None):
         return [ly.name for ly in viewer.layers
@@ -287,11 +324,11 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     # ------------------------------------------------------------------
     # Shared inputs
     # ------------------------------------------------------------------
-    id_a_input = SpinBox(name="ID_A", label="ID [A] (target / mother):", value=0, max=2_000_000_000)
-    id_b_input = SpinBox(name="ID_B", label="ID [B] (destination / daughter):", value=0, max=2_000_000_000)
+    id_a_input = SpinBox(name="ID_A", label="ID [A]:", value=0, max=2_000_000_000)
+    id_b_input = SpinBox(name="ID_B", label="ID [B]:", value=0, max=2_000_000_000)
     flag_filter = ComboBox(name="Filter", label="Flag x-ray:",
                            choices=[FILTER_ALL, FILTER_MITOSIS, FILTER_EXIT, FILTER_DEATH,
-                                    FILTER_AMBIGUOUS])
+                                    FILTER_SENESCENCE, FILTER_AMBIGUOUS])
 
     def current_frame():
         return int(viewer.dims.current_step[0])
@@ -401,11 +438,13 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             _cell_focus([id_a_input.value])
         else:
             labels_layer.show_selected_label = False
-            target = {FILTER_MITOSIS: OUTCOME_MITOSIS, FILTER_EXIT: OUTCOME_EXIT,
-                      FILTER_DEATH: OUTCOME_DEATH,
-                      FILTER_AMBIGUOUS: OUTCOME_AMBIGUOUS}.get(flag_filter.value)
+            # pre-0.12 "Death/Senescence" shows under both, until re-flagged
+            target = {FILTER_MITOSIS: [OUTCOME_MITOSIS], FILTER_EXIT: [OUTCOME_EXIT],
+                      FILTER_DEATH: [OUTCOME_DEATH, OUTCOME_DEATH_OR_SENESCENCE],
+                      FILTER_SENESCENCE: [OUTCOME_SENESCENCE, OUTCOME_DEATH_OR_SENESCENCE],
+                      FILTER_AMBIGUOUS: [OUTCOME_AMBIGUOUS]}.get(flag_filter.value)
             if target is not None:
-                ids = list(df[df[COL_OUTCOME].str.lower() == target.lower()]
+                ids = list(df[df[COL_OUTCOME].str.lower().isin([t.lower() for t in target])]
                            [COL_TRACK].dropna().astype(int).unique())
                 dv = dv[dv[COL_TRACK].isin(ids)]
                 labels_layer.visible = False
@@ -629,7 +668,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     btn_shuffle = PushButton(text="Shuffle colors")
     btn_undo = PushButton(text="Undo  [Ctrl+Z]")
     lbl_curation = Label(value="--- BASIC CURATION ---")
-    btn_merge = PushButton(text="Merge (A becomes B across the movie)  [g]")
+    btn_merge = PushButton(text="Merge [A] into [B]  [g]")
     btn_swap_future = PushButton(text="Swap / cut (from here onward)  [s]")
     btn_swap_local = PushButton(text="Local swap (this frame only)  [Shift+S]")
     btn_new_track = PushButton(text="Relabel mask (new ID)  [n]")
@@ -638,34 +677,35 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     btn_harmonize = PushButton(text="Harmonize colors")
     btn_delete = PushButton(text="Delete cell [A] (this frame)  [x]")
     btn_delete_track = PushButton(text="Exterminate track [A] (whole movie)")
-    btn_rescue = PushButton(text="Rescue orphan masks (assign new ID)")
+    btn_rescue = PushButton(text="Rescue orphan masks")
     btn_autotrack = PushButton(text="Auto-tracking (ID [A] only)")
     lbl_flags = Label(value="--- OUTCOME FLAGS (on ID [A]) ---")
     btn_flag_mitosis = PushButton(text="Mark: MITOSIS  [d]")
-    btn_flag_exit = PushButton(text="Mark: EXIT (left the field)  [w]")
-    btn_flag_death = PushButton(text="Mark: DEATH / SENESCENCE  [k]")
-    btn_flag_ambiguous = PushButton(text="Mark: AMBIGUOUS (unsure)  [b]")
+    btn_flag_exit = PushButton(text="Mark: EXIT  [w]")
+    btn_flag_death = PushButton(text="Mark: DEATH  [k]")
+    btn_flag_senescence = PushButton(text="Mark: SENESCENCE  [h]")
+    btn_flag_ambiguous = PushButton(text="Mark: AMBIGUOUS  [b]")
     btn_flag_clear = PushButton(text="Clear flags of ID [A]  [c]")
     lbl_lineage = Label(value="--- LINEAGE / GENEALOGY ---")
     btn_link_parent = PushButton(text="Link mother [A] -> daughter [B]  [l]")
-    btn_lineage_editor = PushButton(text="Edit lineage of [A] (parent + daughters)")
+    btn_lineage_editor = PushButton(text="Edit lineage of [A]")
     btn_cut_ghosts = PushButton(text="Cut post-mitosis ghosts")
-    btn_tree_plot = PushButton(text="Show lineage tree plot (1.1, 1.2 labels)")
+    btn_tree_plot = PushButton(text="Show lineage tree plot")
     tree_max_families = SpinBox(label="Tree: max families", value=60, min=1, max=100000)
     tree_include_singles = CheckBox(text="Tree: include single-cell families", value=False)
     btn_validate = PushButton(text="Validate lineage topology")
     lbl_diag = Label(value="--- DIAGNOSTICS & EXPORT ---")
     btn_diagnose = PushButton(text="Open diagnostics panel")
-    btn_triage = PushButton(text="Open triage queue (large datasets)")
+    btn_triage = PushButton(text="Open triage queue")
     btn_relink = PushButton(text="Assisted gap relinking")
     gap_method = ComboBox(name="GapMethod", label="Gap predictor:",
                           choices=["linear", "spline"], value="spline")
-    btn_fill_gaps = PushButton(text="Fill gaps (interpolate trajectory)")
-    btn_swaps = PushButton(text="Detect identity swaps (no jump)")
-    btn_morph = PushButton(text="Detect segmentation errors (morphology)")
+    btn_fill_gaps = PushButton(text="Fill gaps")
+    btn_swaps = PushButton(text="Detect identity swaps")
+    btn_morph = PushButton(text="Detect segmentation errors")
     btn_export_cell = PushButton(text="Export cell [A] video")
-    btn_export_video = PushButton(text="Export presentation (screen)")
-    btn_save = PushButton(text="SAVE ALL (atomic)  [Ctrl+S]")
+    btn_export_video = PushButton(text="Export presentation")
+    btn_save = PushButton(text="SAVE ALL  [Ctrl+S]")
     save_backup_cb = CheckBox(text="Keep a backup of the previous files on save", value=True)
 
     # ---- setup ----
@@ -695,6 +735,9 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
 
     @btn_flag_death.clicked.connect
     def _fd(): finish(ops.apply_flag(state, id_a_input.value, OUTCOME_DEATH), "flag_death", [id_a_input.value])
+
+    @btn_flag_senescence.clicked.connect
+    def _fsn(): finish(ops.apply_flag(state, id_a_input.value, OUTCOME_SENESCENCE), "flag_senescence", [id_a_input.value])
 
     @btn_flag_ambiguous.clicked.connect
     def _fa(): finish(ops.apply_flag(state, id_a_input.value, OUTCOME_AMBIGUOUS), "flag_ambiguous", [id_a_input.value])
@@ -783,7 +826,8 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         fig = lineage_tree_figure(
             state.df,
             max_families=int(tree_max_families.value),
-            include_singles=bool(tree_include_singles.value))
+            include_singles=bool(tree_include_singles.value),
+            time_table=time_axis["table"])
         if fig is None:
             return show_error("No lineage or flagged cells to plot.")
         stats.show(fig)
@@ -1273,14 +1317,16 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
 
         # Whole-cell mask: re-pair against the final nucleus mask, relabel paired
         # cells to their track_id, and carry pairing + CII into the curated CSV.
-        cell_tbl = cell_relab = None
+        cell_tbl = cell_relab = cell_links = None
         cell_min = float(cell_min_frac.value)
         if cell_mask["layer"] is not None:
             try:
                 cell_arr = np.asarray(cell_mask["layer"].data)
-                cell_relab = cells_mod.relabel_cells(state.mask, cell_arr, cell_min)
-                cell_tbl = cells_mod.cell_table(state.mask, cell_arr, cell_min,
-                                                relabelled=cell_relab)
+                cell_relab, links, _, _ = cells_mod.link_cells(
+                    state.mask, cell_arr, cell_min, cells_mod.manual_links(df_clean))
+                df_clean = cells_mod.apply_links(df_clean, links)
+                cell_tbl = cells_mod.cell_table(cell_relab, links, state.mask)
+                cell_links = cells_mod.links_dict(links)
             except Exception as exc:
                 return show_error(f"Save cancelled: whole-cell pairing failed: {exc}")
             df_clean = df_clean.drop(columns=[c for c in cells_mod.CELL_COLS
@@ -1396,7 +1442,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                 extra_tables=(list(extra_feature_tables)
                               + ([cell_tbl] if cell_tbl is not None else [])) or None,
                 time_table=time_axis["table"], provenance=provenance,
-                cell_mask=cell_relab)
+                cell_mask=cell_relab, cell_links=cell_links)
             audit.record("export_tables",
                          detail=f"{len(res['files'])} tables, "
                                 f"{res['n_validated_tracks']} validated tracks -> {res['dir']}")
@@ -1414,28 +1460,28 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     pixel_size_input = FloatSpinBox(label="Pixel size (um/px):", value=1.0, min=0.0001, step=0.05)
     frame_interval_input = FloatSpinBox(label="Frame interval (min/frame):", value=1.0, min=0.0001, step=0.5)
     exclude_border_cb = CheckBox(label="Exclude border-touching points", value=False)
-    exclude_interp_cb = CheckBox(label="Exclude interpolated (gap-filled) frames", value=False)
+    exclude_interp_cb = CheckBox(label="Exclude interpolated frames", value=False)
     export_window = SpinBox(label="Window for accumulated export:", value=7, min=2, max=1000)
 
     # --- Fluorescence: ring params, preview, ERK-KTR, 53BP1 ---
     ring_dilation = SpinBox(label="Cytoplasm ring width (px):", value=2, min=1, max=20)
     ring_gap = SpinBox(label="Ring gap from nucleus (px):", value=1, min=0, max=10)
     use_ellipse_cb = CheckBox(
-        label="Ring geometry: ellipse-fit (vs. contour dilation)", value=False)
+        label="Ring geometry: ellipse-fit", value=False)
     # Two explicit channel roles so both can be set at once: the cytoplasm/reporter
     # channel drives ERK-KTR C/N and the ring preview; the nucleus channel drives
     # the 53BP1 nuclear-texture measure. Each button uses the right one.
-    cyto_channel = ComboBox(label="Cytoplasm channel (ERK-KTR):",
+    cyto_channel = ComboBox(label="Cytoplasm channel:",
                             choices=_image_layer_choices)
-    nuc_channel = ComboBox(label="Nucleus channel (53BP1):",
+    nuc_channel = ComboBox(label="Nucleus channel:",
                            choices=_image_layer_choices, value=LAYER_RAW)
-    bg_roi_layer = ComboBox(label="Background ROI (cell-free):", choices=_roi_layer_choices)
+    bg_roi_layer = ComboBox(label="Background ROI:", choices=_roi_layer_choices)
     neighbor_gap = SpinBox(label="Keep ring clear of neighbours (px):", value=0,
                            min=0, max=20)
     btn_add_channel = PushButton(text="Add fluorescence channel...")
     btn_measure_source = PushButton(text="Set RAW measurement source for a channel...")
     btn_ring_preview = PushButton(text="Preview ring on a random nucleus")
-    btn_ring_sweep = PushButton(text="Sweep ring width (pick by plateau)")
+    btn_ring_sweep = PushButton(text="Sweep ring width")
     btn_time_axis = PushButton(text="Set time axis from frame folder...")
     lbl_measure_src = Label(value="Measurement source: (display array)")
     lbl_time_axis = Label(value="Time axis: assuming a uniform frame interval")
@@ -1513,11 +1559,12 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     # ---- whole-cell (cytoplasm) mask ----
     lbl_cell = Label(value=("Whole-cell mask: " + os.path.basename(cell_mask["path"])
                             if cell_mask["path"] else "Whole-cell mask: none loaded"))
-    btn_add_cell = PushButton(text="Add whole-cell (cytoplasm) mask...")
+    btn_add_cell = PushButton(text="Add whole-cell mask...")
     cell_min_frac = FloatSpinBox(label="Pairing: min nucleus fraction in cell:",
                                  value=float(_cell_meta.get("min_frac", 0.5)),
                                  min=0.05, max=1.0, step=0.05)
     btn_pair_review = PushButton(text="Pair nuclei <-> cells and review")
+    btn_cell_nuclei = PushButton(text="Edit cell <-> nuclei of [A]")
 
     @btn_add_cell.clicked.connect
     def _add_cell_mask():
@@ -1590,7 +1637,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     refine_image = ComboBox(label="Threshold image:", choices=_image_layer_choices,
                             value=LAYER_RAW)
     btn_refine = PushButton(text="Start painting session (this frame)")
-    btn_new_cell = PushButton(text="New cell ID (unused)")
+    btn_new_cell = PushButton(text="New cell ID")
     lbl_refine = Label(value="Start, paint, then Finish: only painted cells are refined.")
     _START, _FINISH = btn_refine.text, "Finish: refine the painted cells"
     ref_sess = {}   # layer, frame, before (plane copy), is_nuc while a session is open
@@ -1689,11 +1736,13 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                             + (f". Not refined: {', '.join(failed)}" if failed else ""))
 
     def _paired_cell_mask():
-        """Whole-cell stack relabelled to track_id (None when no mask loaded)."""
+        """(relabelled cell stack, {(frame, track): cell}) or (None, None)."""
         if cell_mask["layer"] is None:
-            return None
-        return cells_mod.relabel_cells(state.mask, np.asarray(cell_mask["layer"].data),
-                                       float(cell_min_frac.value))
+            return None, None
+        relab, links, _, _ = cells_mod.link_cells(
+            state.mask, np.asarray(cell_mask["layer"].data), float(cell_min_frac.value),
+            cells_mod.manual_links(state.df))
+        return relab, cells_mod.links_dict(links)
 
     def _pick_pairing(frame, nid, cid):
         jump_to(frame, nid if nid else None)
@@ -1706,27 +1755,15 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         if L is None:
             return show_error("Load a whole-cell mask first.")
         mf = float(cell_min_frac.value)
-        # Paint each paired cell with its nucleus' track_id now (not only on
-        # save); one Ctrl+Z puts the previous cell IDs back.
-        data = L.data
-        new, maps = cells_mod.relabel_cells(state.mask, data, mf, return_maps=True)
-        if not np.array_equal(new, data):
-            data[...] = new
-            L.refresh()
-            undo_order.append(SimpleNamespace(
-                undo=lambda: (cells_mod.undo_relabel(data, maps), L.refresh()),
-                undo_label="cell IDs from pairing"))
-            audit.record("pair_relabel_cells", detail=f"min_frac={mf:g}")
-        del new
-        pairs, orphans = cells_mod.pair_stack(state.mask, np.asarray(L.data), mf)
+        pairs, orphans = _relink_cells("pair nuclei <-> cells")
         frac = cells_mod.paired_fraction_per_frame(pairs)
         items = []
-        conf = pairs[pairs["pair_status"] == cells_mod.CONFLICT]
-        for (f, c), g in conf.groupby(["frame", "cell_label"]):
-            ids = [int(t) for t in g["track_id"]]
+        multi = pairs[pairs["pair_status"] == cells_mod.MULTI]
+        for (f, c), g in multi.groupby(["frame", "cell_label"]):
+            ids = sorted(int(t) for t in g["track_id"])
             near = cells_mod.near_division(state.df, ids, f)
             items.append((int(f), ids[0], int(c),
-                          f"frame {f}: CONFLICT - cell {c} holds nuclei {ids}"
+                          f"frame {f}: cell {c} holds nuclei {ids} (multinucleated)"
                           + ("  (near a division)" if near else "")))
         for r in pairs[pairs["pair_status"] == cells_mod.UNPAIRED].itertuples():
             items.append((int(r.frame), int(r.track_id), 0,
@@ -1739,18 +1776,62 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         worst = (f"lowest frame {int(frac.idxmin())} ({frac.min():.0%}), "
                  f"median {frac.median():.0%}" if len(frac) else "-")
         header = (f"min nucleus fraction = {mf:g}.  Paired {n.get('paired', 0)}, "
-                  f"conflict {n.get('conflict', 0)}, unpaired {n.get('unpaired', 0)}, "
+                  f"multinucleated {n.get('multinucleated', 0)}, unpaired {n.get('unpaired', 0)}, "
                   f"orphan cells {len(orphans)}.\nNuclei paired per frame: {worst}. "
                   f"A whole-frame drop means the masks are misaligned, not biology.\n"
-                  f"Double-click to jump. Split a cell by painting a new label (M).")
+                  f"Double-click to jump. Split a cell by painting a new label, or "
+                  f"edit links with 'Edit cell <-> nuclei of [A]'.")
         lbl_cell.value = (f"Whole-cell: {n.get('paired', 0)} paired, "
-                          f"{n.get('conflict', 0)} conflict, "
+                          f"{n.get('multinucleated', 0)} multinucleated, "
                           f"{n.get('unpaired', 0)} unpaired")
         dlg = CellPairingDialog(header, items, _pick_pairing)
         open_dialogs["cell_pairing"] = dlg
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
+
+    def _cell_edit(action, nucleus, cell, scope, f):
+        """One link edit from the cell <-> nuclei window, over the chosen frames."""
+        df = state.df
+        mine = set(df[df[COL_TRACK] == nucleus][COL_FRAME].astype(int))
+        frames = ([f] if scope == CellNucleiDialog.SCOPES[0] else
+                  [g for g in mine if g >= f] if scope == CellNucleiDialog.SCOPES[1]
+                  else list(mine))
+        frames = sorted(g for g in frames if g in mine)
+        skipped = 0
+        if action == "attach":
+            data = cell_mask["layer"].data
+            keep = [g for g in frames if (data[g] == cell).any()]
+            skipped, frames = len(frames) - len(keep), keep
+        if not frames:
+            return f"Nothing to change (nucleus {nucleus} in no frame of that range)."
+
+        def edit(d):
+            sel = (d[COL_TRACK] == nucleus) & d[COL_FRAME].isin(frames)
+            if cells_mod.COL_CELL_LINK not in d.columns:
+                d[cells_mod.COL_CELL_LINK] = "auto"
+            if action == "auto":
+                d.loc[sel, cells_mod.COL_CELL_LINK] = "auto"
+            else:
+                d.loc[sel, "cell_label"] = cell if action == "attach" else 0
+                d.loc[sel, cells_mod.COL_CELL_LINK] = "manual"
+        _relink_cells(f"cell link: {action} nucleus {nucleus} ({len(frames)} frames)", edit)
+        return (f"{action}: nucleus {nucleus}, {len(frames)} frame(s)"
+                + (f"; {skipped} skipped (cell {cell} absent there)" if skipped else "") + ".")
+
+    @btn_cell_nuclei.clicked.connect
+    def _open_cell_nuclei():
+        if cell_mask["layer"] is None:
+            return show_error("Load a whole-cell mask first.")
+        a = int(id_a_input.value or 0)
+        if a <= 0:
+            return show_error("Select ID [A] (Shift+click a nucleus).")
+        if cells_mod.COL_CELL_LINK not in state.df.columns:   # new or pre-0.12 table
+            _relink_cells("pair nuclei <-> cells")
+        dlg = CellNucleiDialog(None, state, a, current_frame, _cell_edit, jump_to)
+        open_dialogs["cell_nuclei"] = dlg
+        dlg.show()
+        dlg.raise_()
 
     def _refresh_measure_labels():
         names = [n for n in (cyto_channel.value, nuc_channel.value) if n]
@@ -1940,7 +2021,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         sweep.to_csv(os.path.join(out_dir, f"{base}_ring_sweep.csv"), index=False)
     btn_ring_sweep.clicked.connect(_ring_sweep)
 
-    btn_config_channels = PushButton(text="Configure channels (color / measure)...")
+    btn_config_channels = PushButton(text="Configure channels...")
 
     def _config_channels():
         """Re-open the channel dialog to toggle 'measure' (and color) live."""
@@ -1983,8 +2064,8 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             show_error(f"Ring preview failed: {exc}")
     btn_ring_preview.clicked.connect(_ring_preview)
 
-    btn_erk = PushButton(text="Compute ERK-KTR C/N (cytoplasm channel -> features)")
-    btn_53bp1 = PushButton(text="Measure 53BP1 nuclear texture (nucleus channel -> features)")
+    btn_erk = PushButton(text="Compute ERK-KTR C/N")
+    btn_53bp1 = PushButton(text="Measure 53BP1 nuclear texture")
 
     def _erk_ktr():
         name = cyto_channel.value
@@ -1992,6 +2073,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         if stack is None:
             return show_error("Pick a valid Cytoplasm channel.")
         show_info(_measure_note(name))
+        _cm, _cl = _paired_cell_mask()
         df = fluorescence.measure_intensity(
             stack, state.mask, channel_name=name,
             dilation=int(ring_dilation.value), gap=int(ring_gap.value),
@@ -1999,7 +2081,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             background_mode=_background_mode_from_choice(bg_roi_layer.value),
             use_ellipse=use_ellipse_cb.value,
             neighbor_gap=int(neighbor_gap.value), on_warning=show_error,
-            cell_mask=_paired_cell_mask())
+            cell_mask=_cm, cell_links=_cl)
         if df.empty:
             return show_error("No cells measured.")
         col = f"{name}_cn_ratio"
@@ -2055,13 +2137,13 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                   f"added to next export.")
     btn_53bp1.clicked.connect(_dsb_53bp1)
 
-    btn_nma = PushButton(text="Plot NMA (Area vs NII, per cell-frame)")
-    btn_compare = PushButton(text="Compare cell [A] vs dataset (by group)")
+    btn_nma = PushButton(text="Plot NMA")
+    btn_compare = PushButton(text="Compare cell [A] vs dataset")
 
-    btn_stats_lifetime = PushButton(text="Lifetime (treated vs control, mitotic vs not)")
-    btn_stats_migration = PushButton(text="Migration (speed, displacement, directionality)")
-    btn_stats_motility = PushButton(text="Motility (diffusion, persistence, turning, confinement)")
-    btn_stats_area = PushButton(text="Area (by group and over time)")
+    btn_stats_lifetime = PushButton(text="Lifetime")
+    btn_stats_migration = PushButton(text="Migration")
+    btn_stats_motility = PushButton(text="Motility")
+    btn_stats_area = PushButton(text="Area")
     btn_stats_growth = PushButton(text="Population growth curve")
     btn_stats_outcomes = PushButton(text="Outcome distribution")
     btn_stats_division = PushButton(text="Division events over time")
@@ -2069,7 +2151,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     btn_stats_export = PushButton(text="Export per-track summary (CSV)")
 
     # ---- new: temporal-gradient boxplot ----
-    lbl_gradient = Label(value="--- TEMPORAL GRADIENT (boxplot) ---")
+    lbl_gradient = Label(value="--- TEMPORAL GRADIENT ---")
     # Quantity for the Y axis: area (from the mask) plus any numeric per-frame
     # column (e.g. area_px, perimeter once merged, x/y, speed columns).
     _grad_cols = ["area"] + [c for c in state.df.columns
@@ -2083,7 +2165,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     btn_gradient = PushButton(text="Plot boxplot + temporal gradient")
 
     # ---- new: per-track trajectory plots (one line per cell) ----
-    lbl_traj = Label(value="--- TRAJECTORY PLOTS (one line per cell) ---")
+    lbl_traj = Label(value="--- TRAJECTORY PLOTS ---")
     traj_mode = ComboBox(
         label="Plot type:",
         choices=["timeseries", "cumulative", "spider", "window"],
@@ -2332,6 +2414,11 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                 return show_error("No valid tracks for the summary.")
         else:
             source = stats_df()
+            if custom_y.value in cells_mod.CELL_COLS and "cell_label" in source.columns:
+                # a multinucleated cell repeats on every nucleus row: plot each
+                # cell once per frame, or it is counted n times
+                source = source[source["cell_label"] > 0].drop_duplicates(
+                    [COL_FRAME, "cell_label"])
         try:
             fig = stats.custom_plot(source, custom_x.value, custom_y.value,
                                     group_by=group, agg=custom_agg.value,
@@ -2365,6 +2452,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     _bind("d", lambda: _hk_flag(OUTCOME_MITOSIS, "flag_mitosis"))   # division
     _bind("w", lambda: _hk_flag(OUTCOME_EXIT, "flag_exit"))         # went off-field
     _bind("k", lambda: _hk_flag(OUTCOME_DEATH, "flag_death"))       # killed
+    _bind("h", lambda: _hk_flag(OUTCOME_SENESCENCE, "flag_senescence"))
     _bind("b", lambda: _hk_flag(OUTCOME_AMBIGUOUS, "flag_ambiguous"))
     _bind("c", lambda: finish(ops.clear_flag(state, id_a_input.value),
                               "flag_clear", [id_a_input.value]))     # clear
@@ -2500,13 +2588,14 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                   btn_delete_track, btn_rescue, btn_autotrack]),
         _section("OUTCOME FLAGS (on ID [A])",
                  [btn_flag_mitosis, btn_flag_exit, btn_flag_death,
-                  btn_flag_ambiguous, btn_flag_clear]),
+                  btn_flag_senescence, btn_flag_ambiguous, btn_flag_clear]),
         _section("LINEAGE / GENEALOGY",
                  [btn_link_parent, btn_lineage_editor,
                   btn_cut_ghosts, btn_tree_plot, tree_max_families,
                   tree_include_singles, btn_validate]),
-        _section("WHOLE-CELL MASK (cytoplasm)",
-                 [btn_add_cell, lbl_cell, cell_min_frac, btn_pair_review],
+        _section("WHOLE-CELL MASK",
+                 [btn_add_cell, lbl_cell, cell_min_frac, btn_pair_review,
+                  btn_cell_nuclei],
                  collapsed=True),
         _section("REFINE PAINTED CELL",
                  [refine_target, refine_image, btn_refine, btn_new_cell, lbl_refine],

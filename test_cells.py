@@ -13,7 +13,7 @@ from curator import cells, analysis
 def _frame():
     """One frame, four situations side by side.
 
-    nucleus 1 inside cell 10 (paired); nuclei 2 and 3 inside cell 20 (conflict);
+    nucleus 1 inside cell 10 (paired); nuclei 2 and 3 inside cell 20 (multinucleated);
     nucleus 4 outside every cell (unpaired); cell 30 holds no nucleus (orphan).
     """
     nuc = np.zeros((40, 80), np.uint32)
@@ -25,49 +25,81 @@ def _frame():
     return nuc, cel
 
 
-def test_pair_frame_cases():
+def test_link_frame_cases():
     nuc, cel = _frame()
-    pairs, orphans = cells.pair_frame(nuc, cel)
-    assert pairs[1] == (10, cells.PAIRED)
-    assert pairs[2] == (20, cells.CONFLICT) and pairs[3] == (20, cells.CONFLICT)
-    assert pairs[4] == (0, cells.UNPAIRED)
-    assert orphans == [30]              # a contested cell is not an orphan
+    links, orphans, _, _ = cells.link_frame(nuc, cel)
+    assert links[1] == (1, cells.PAIRED, 1)
+    assert links[2] == (2, cells.MULTI, 2) and links[3] == (2, cells.MULTI, 2)
+    assert links[4] == (0, cells.UNPAIRED, 0)
+    assert orphans == [cells.CELL_UNPAIRED_BASE + 1]
 
 
 def test_min_frac_boundary():
     nuc = np.zeros((10, 10), np.uint32); cel = np.zeros((10, 10), np.uint32)
     nuc[0:4, 0:4] = 1                   # 16 px
     cel[0:2, 0:4] = 5                   # covers exactly 8 px = 0.5
-    assert cells.pair_frame(nuc, cel, 0.5)[0][1] == (5, cells.PAIRED)
-    assert cells.pair_frame(nuc, cel, 0.6)[0][1] == (0, cells.UNPAIRED)
+    assert cells.link_frame(nuc, cel, 0.5)[0][1] == (1, cells.PAIRED, 1)
+    assert cells.link_frame(nuc, cel, 0.6)[0][1] == (0, cells.UNPAIRED, 0)
 
 
 def test_relabel_round_trip_and_no_loss():
     nuc, cel = _frame()
     ns, cs = nuc[None], cel[None]
     rel = cells.relabel_cells(ns, cs)
-    assert set(np.unique(rel[0])) == {0, 1, cells.CELL_UNPAIRED_BASE + 1,
-                                      cells.CELL_UNPAIRED_BASE + 2}
+    assert set(np.unique(rel[0])) == {0, 1, 2, cells.CELL_UNPAIRED_BASE + 1}
     assert ((rel > 0) == (cs > 0)).all()          # no cell pixel lost
-    p1, _ = cells.pair_stack(ns, cs)
-    p2, _ = cells.pair_stack(ns, rel)
-    s1 = p1.set_index("track_id")["pair_status"]
-    s2 = p2.set_index("track_id")["pair_status"]
-    assert s1.equals(s2)
-    assert p2.set_index("track_id").loc[1, "cell_label"] == 1
-    # Saving twice is stable.
-    assert (cells.relabel_cells(ns, rel) == rel).all()
+    _, l1, _, _ = cells.link_cells(ns, cs)
+    _, l2, _, _ = cells.link_cells(ns, rel)
+    assert l1.equals(l2)
+    assert (cells.relabel_cells(ns, rel) == rel).all()   # pairing twice is stable
 
 
 def test_cell_table_cii_equals_nii_of_same_shape():
     nuc, cel = _frame()
-    t = cells.cell_table(nuc[None], cel[None]).set_index("track_id")
+    relab, links, _, _ = cells.link_cells(nuc[None], cel[None])
+    t = cells.cell_table(relab, links, nuc[None]).set_index("track_id")
     shape = np.where(cel == 10, 1, 0).astype(np.uint32)[None]
     nii = analysis.nuclear_morphometry(shape).iloc[0]["nii"]
     assert np.isclose(t.loc[1, "cell_cii"], nii)
     assert t.loc[1, "cell_area_px"] == 18 * 18
     assert t.loc[1, "cyto_area_px"] == 18 * 18 - 16
-    assert np.isnan(t.loc[2, "cell_cii"]) and np.isnan(t.loc[4, "cell_area_px"])
+    assert np.isnan(t.loc[4, "cell_area_px"])
+
+
+def test_multinucleated_rows_share_the_cell():
+    nuc, cel = _frame()
+    relab, links, _, _ = cells.link_cells(nuc[None], cel[None])
+    t = cells.cell_table(relab, links, nuc[None]).set_index("track_id")
+    assert t.loc[2, "cell_label"] == t.loc[3, "cell_label"] == 2
+    assert t.loc[2, "n_nuclei"] == t.loc[3, "n_nuclei"] == 2
+    assert t.loc[2, "cell_area_px"] == t.loc[3, "cell_area_px"] == 18 * 25
+    assert t.loc[2, "cyto_area_px"] == 18 * 25 - 2 * 16     # minus BOTH nuclei
+
+
+def test_manual_link_survives_and_renames():
+    nuc, cel = _frame()
+    # nucleus 1 forced out of its cell; nucleus 4 forced into cell 20 (raw label)
+    manual = {(0, 1): 0, (0, 4): 20}
+    relab, links, _, _ = cells.link_cells(nuc[None], cel[None], manual=manual)
+    l = links.set_index("track_id")
+    assert l.loc[1, "pair_status"] == cells.UNPAIRED
+    assert l.loc[4, "cell_label"] == 2 and l.loc[4, "n_nuclei"] == 3
+    # the cell got relabelled to 2; feeding the stored labels back is stable
+    again = {(0, 1): 0, (0, 4): int(l.loc[4, "cell_label"])}
+    relab2, links2, _, _ = cells.link_cells(nuc[None], relab, manual=again)
+    assert links2.equals(links) and (relab2 == relab).all()
+
+
+def test_manual_and_apply_links_on_a_table():
+    df = pd.DataFrame({"frame": [0, 0], "track_id": [1, 4],
+                       "cell_label": [0, 20], "cell_link": ["manual", "auto"]})
+    assert cells.manual_links(df) == {(0, 1): 0}
+    links = pd.DataFrame({"frame": [0], "track_id": [1], "cell_label": [0],
+                          "pair_status": [cells.UNPAIRED], "n_nuclei": [0]})
+    out = cells.apply_links(df, links)
+    assert list(out["cell_link"]) == ["manual", "auto"]
+    assert out.set_index("track_id").loc[4, "cell_label"] == 0     # no link row -> 0
+    assert cells.manual_links(pd.DataFrame({"frame": [0], "track_id": [1]})) == {}
 
 
 def test_near_division():
@@ -85,9 +117,9 @@ def test_quarantined_nucleus_claims_nothing():
     nuc = np.zeros((20, 20), np.uint32); cel = np.zeros_like(nuc)
     cel[2:18, 2:18] = 5
     nuc[4:8, 4:8] = 1
-    nuc[10:14, 10:14] = QUARANTINE_START + 3          # would make a conflict
-    pairs, orphans = cells.pair_frame(nuc, cel)
-    assert pairs == {1: (5, cells.PAIRED)} and orphans == []
+    nuc[10:14, 10:14] = QUARANTINE_START + 3          # would make it multinucleated
+    links, orphans, _, _ = cells.link_frame(nuc, cel)
+    assert links == {1: (1, cells.PAIRED, 1)} and orphans == []
 
 
 def test_centroids_with_huge_ids_and_variants():
@@ -121,13 +153,27 @@ def test_relabel_round_trip():
     nuc = np.zeros((2, 20, 30), np.uint32)
     cel = np.zeros((2, 20, 30), np.uint32)
     nuc[:, 2:5, 2:5] = 9; cel[0, 0:8, 0:8] = 40; cel[1, 0:8, 0:8] = 55   # paired, ID drifts
-    nuc[:, 2:5, 12:15] = 3; nuc[:, 2:5, 16:19] = 4; cel[:, 0:8, 10:20] = 41  # conflict
+    nuc[:, 2:5, 12:15] = 3; nuc[:, 2:5, 16:19] = 4; cel[:, 0:8, 10:20] = 41  # multinucleated
     cel[:, 12:18, 22:28] = 77                                            # orphan
     new, maps = cells.relabel_cells(nuc, cel, return_maps=True)
     assert (new[:, 0, 0] == 9).all(), "paired cell must carry the nucleus ID in every frame"
     back = new.copy()
     cells.undo_relabel(back, maps)
     assert (back == cel).all()
+
+
+def test_cytoplasm_of_a_multinucleated_cell():
+    from curator import fluorescence
+    nuc = np.zeros((1, 30, 40), np.uint32); cel = np.zeros_like(nuc)
+    nuc[0, 10:16, 6:12] = 3; nuc[0, 10:16, 26:32] = 8; cel[0, 2:28, 2:38] = 55
+    relab, links, _, _ = cells.link_cells(nuc, cel)
+    ch = np.where(nuc > 0, 100.0, 0.0) + np.where((cel > 0) & (nuc == 0), 50.0, 0.0)
+    df = fluorescence.measure_intensity(ch, nuc, "erk", subtract_background=False,
+                                        cell_mask=relab,
+                                        cell_links=cells.links_dict(links)).set_index("track_id")
+    cyto_px = 26 * 36 - 2 * 36
+    assert df.loc[3, "erk_cytocell_px"] == df.loc[8, "erk_cytocell_px"] == cyto_px
+    assert df.loc[8, "erk_cn_ratio_cellmask"] == 0.5
 
 
 if __name__ == "__main__":

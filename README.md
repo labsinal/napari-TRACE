@@ -51,7 +51,7 @@ validate that accepted batch with a random sample and an empirical error rate.
 - Identity fixes: merge, swap, cut, relabel, delete (single frame or whole track).
 - Mask reconciliation: sync the table to the mask, rescue orphan masks, split
   disconnected blobs, auto-track a single cell across the movie.
-- Outcome flags: mitosis, exit, death/senescence, ambiguous.
+- Outcome flags: mitosis, exit, death, senescence, ambiguous.
 - Lineage editing with a confirmation step so a manual link always wins, a visual
   per-cell lineage editor (parent + daughters), a topology validator and a
   re-sequencing pass that numbers families by generation.
@@ -73,9 +73,9 @@ validate that accepted batch with a random sample and an empirical error rate.
   and an orientation-independent area/box (minimum rotated rectangle).
 - Optional **whole-cell (cytoplasm) mask**: loaded, painted and saved like the
   nucleus mask. On save each nucleus is paired with the cell that holds most of
-  it, the pairing is reviewed in a list (conflicts, unpaired nuclei, orphan
-  cells), and the Cellular Irregularity Index (CII, CellMorph) of every paired
-  cell goes to the table. With an ERK-KTR channel, the cytoplasm can also be
+  it, the pairing is reviewed in a list (multinucleated cells, unpaired nuclei,
+  orphan cells), links can be edited by hand, and the Cellular Irregularity
+  Index (CII, CellMorph) of every cell goes to the table. With an ERK-KTR channel, the cytoplasm can also be
   measured as cell minus nucleus, next to the classic ring.
 - **Assisted refine** after CloMA: open a painting session, paint thick over
   badly segmented cells (with their own ID) and over cells nobody segmented
@@ -181,7 +181,7 @@ pip show napari-TRACE
 Every launch also prints one line naming the versions actually in use:
 
 ```text
-napari-TRACE 0.11.1 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
+napari-TRACE 0.12.0 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
 ```
 
 Keep that line with your results. Shape and texture features are computed
@@ -416,9 +416,12 @@ daughter. Fill them by clicking in the viewer:
 - **Shift + click** → puts that cell's ID in **[A]**.
 - **Ctrl + click** → puts that cell's ID in **[B]**.
 
-**Outcomes.** Each cell can have one final outcome: Mitosis, Exit,
-Death/Senescence, or Ambiguous (a deliberate "reviewed but none of the above").
-An empty outcome means the cell is not curated yet.
+**Outcomes.** Each cell can have one final outcome: Mitosis, Exit, Death,
+Senescence (does not count as a cell leaving the field), or Ambiguous (a deliberate "reviewed but none of the
+above"). An empty outcome means the cell is not curated yet. Tables flagged
+before 0.12 used a single `Death/Senescence`; it is kept as it is (nothing can
+tell which one it was), still counts as a cell leaving the field, appears under
+both the Death and the Senescence filters, and is split by re-flagging the cell.
 
 **Lineage.** The mother→daughter relationship is stored in `parent_id`. A family
 is the whole connected genealogy; its root is the oldest ancestor. Linking a
@@ -454,13 +457,20 @@ Image-Pro Plus uses is not stated in its manual beyond "polygonal outline";
 compare on your own objects before mixing values from the two programs.
 
 **Whole-cell mask and CII.** A second label mask, covering the whole cell, can be
-added next to the nucleus mask. Pairing is computed, never stored by hand: a
-nucleus is paired with the cell that contains the largest share of its pixels,
-if that share is at least the *minimum nucleus fraction* (default 0.5). A cell
-claimed by two or more nuclei is a **conflict**: it is marked and left unpaired.
-On save the cell mask is relabelled so a paired cell carries its nucleus's
-`track_id`; every other cell gets an ID from 3,500,000,000 upward, so it can
-never collide with a track. The Cellular Irregularity Index (Quaiato de Oliveira
+added next to the nucleus mask. A nucleus is linked to the cell that contains
+the largest share of its pixels, if that share is at least the *minimum nucleus
+fraction* (default 0.5). A cell with one nucleus is **paired**; a cell with two
+or more is **multinucleated** (a binucleated cell, a division before
+cytokinesis, or two cells fused by the segmenter): it is listed for review, but
+every nucleus stays linked to it. The cell takes the smallest `track_id` among
+its nuclei, so a cell with one nucleus carries that nucleus's ID; a cell with no
+nucleus gets an ID from 3,500,000,000 upward, so it can never collide with a
+track. The cell itself has no trajectory: the nucleus tracks are not changed.
+The link is stored in the table per frame and track (`cell_label`, and
+`cell_link` = `auto` or `manual`): automatic links are recomputed from the
+masks on every pairing, manual ones (set by hand) are kept. All of this exists
+only when a whole-cell mask is loaded; without one the table gets no cell
+columns. The Cellular Irregularity Index (Quaiato de Oliveira
 et al. 2025, CellMorph) is the same formula as the NII applied to the cell:
 `CII = aspect − area/box + radius_ratio + roundness`.
 
@@ -498,7 +508,8 @@ quarantine range once quarantined IDs exist.
 | `Ctrl` + click | Set **[B]** (destination / daughter) |
 | `d` | Flag **[A]** as Mitosis (division) |
 | `w` | Flag **[A]** as Exit (left the field) |
-| `k` | Flag **[A]** as Death / Senescence |
+| `k` | Flag **[A]** as Death |
+| `h` | Flag **[A]** as Senescence |
 | `b` | Flag **[A]** as Ambiguous |
 | `c` | Clear flags of **[A]** |
 | `g` | Merge **[A]** into **[B]** (whole movie) |
@@ -618,7 +629,7 @@ that pointed at it lose their mother (`parent_id = -1`). The napari tracks layer
 updated in place after every edit (including this one), so it no longer disappears
 from the layer list when a track is exterminated.
 
-**Rescue orphan masks (assign new ID).** Scans all frames for masks present in the
+**Rescue orphan masks.** Scans all frames for masks present in the
 image but absent from the table and creates a new row with a new ID for each one.
 
 **Auto-tracking (ID [A] only).** Consolidates [A] across the movie in three
@@ -632,9 +643,10 @@ Use with care on large datasets: it iterates over every frame.
 ### Outcome flags (act on [A])
 
 - **Mark: MITOSIS**
-- **Mark: EXIT (left the field)**
-- **Mark: DEATH / SENESCENCE**
-- **Mark: AMBIGUOUS (unsure)** — a deliberate "reviewed, none of the above".
+- **Mark: EXIT**
+- **Mark: DEATH**
+- **Mark: SENESCENCE**
+- **Mark: AMBIGUOUS** — a deliberate "reviewed, none of the above".
 - **Clear flags of ID [A]** — removes any outcome from [A].
 
 > Example: you followed cell 22 and saw it die at frame 140. [A]=22, Mark: DEATH.
@@ -656,7 +668,7 @@ is detached to make room); on Cancel nothing changes.
 > If you later link [A]=5, [B]=20 while 5 already has two daughters and 20 already
 > has another mother, you get a confirmation listing both before it proceeds.
 
-**Edit lineage of [A] (parent + daughters).** Opens a dialog that shows the
+**Edit lineage of [A].** Opens a dialog that shows the
 lineage of the cell in [A] and lets you edit it visually in one place, instead of
 juggling the [A]/[B] boxes and separate buttons. It displays the cell's parent
 (`Parent = <id>` or none) and the list of its daughters, and offers:
@@ -666,7 +678,7 @@ juggling the [A]/[B] boxes and separate buttons. It displays the cell's parent
 - **Remove selected daughter** — detach the daughter selected in the list.
 - **Set as parent** — type an ID in "Target ID" and make it the parent of the
   current cell.
-- **Remove parent (detach)** — detach the current cell from its mother.
+- **Remove parent** — detach the current cell from its mother.
 
 Double-clicking the parent or a daughter jumps the viewer there and re-centers the
 editor on that cell, so the dialog doubles as a small lineage browser. Every change
@@ -688,7 +700,15 @@ cuts that ghost segment to a new ID (clearing outcome and parent).
 **Show lineage tree plot.** Draws the genealogies, largest families first. Nodes
 are labelled with a readable genealogy path derived from `parent_id` — the first
 family is `1`, its daughters `1.1` and `1.2`, granddaughters `1.1.1`, `1.1.2`, and
-so on (ordered by birth frame), with the real `track_id` shown small underneath.
+so on (ordered by birth frame), with the real `track_id` shown small beside it.
+The vertical axis is time (frames, or hours once the time axis is set): each dot
+sits where the cell first appears, its line runs to its last frame, and divisions
+are drawn with right angles. Dots and lines are coloured by how long the cell was
+seen (blue short, red long). The end of each line says why it ends: an arrow
+when the cell is still there in the last frame, a bar when it left the field
+(both times are only a minimum: the cell was alive when it stopped being seen),
+an X when it died, a square when it became senescent, a plus for a pre-0.12
+`Death/Senescence` not yet re-flagged, nothing when it divided.
 This is a display-only translation: no IDs or masks are rewritten (so nothing can
 collide with the reserved ID ranges), and the labels always reflect the current
 lineage. Side controls set the maximum number of families (default 60) and whether
@@ -703,35 +723,46 @@ a mother still alive after dividing. It only reports; it does not fix.
 
 Both live in collapsed sections of the panel.
 
-**WHOLE-CELL MASK (cytoplasm).**
+**WHOLE-CELL MASK.**
 
-- **Add whole-cell (cytoplasm) mask...** takes a folder of per-frame masks
+- **Add whole-cell mask...** takes a folder of per-frame masks
   (matched to the movie frames by file name, like extra channels) or a single
   stack, checks that its shape equals the nucleus mask, and copies it into the
   working folder. It is reloaded automatically when the session is reopened.
   **Focus mode, lineage focus and the flag x-ray** also apply to the cell layer:
-  only the cells carrying the focused track IDs stay visible. This relies on the
-  cell having its nucleus' ID, so run the pairing first.
+  only the cells linked to the focused nuclei stay visible (a nucleus of a
+  multinucleated cell shows that cell). This relies on the links, so run the
+  pairing first.
 - **Minimum nucleus fraction** sets the pairing rule (see Core concepts).
-- **Pair nuclei <-> cells and review** first repaints the cell layer: each
-  paired cell takes its nucleus' `track_id` in every frame where it is paired,
-  so a cell paired for the whole movie keeps one constant ID. In a frame where
-  it is not paired (conflict, or too little of the nucleus inside it) it gets a
-  temporary ID from 3,500,000,000 upwards, renumbered on each pairing, so the
-  problem stays visible. One Ctrl+Z puts the previous cell IDs back. It then
-  opens a list of conflicts (marked when
-  they sit near a division), unpaired nuclei and orphan cells, with counts and
-  the paired fraction per frame. Double-click jumps to that frame and nucleus
-  and selects the cell's label on the cell layer, ready to repaint. Repaint the cell layer, then run the review again: pairing is
-  recomputed from the masks every time.
-- On **SAVE ALL** the table gains `cell_label`, `pair_status` (`paired`,
-  `conflict`, `unpaired`), `cell_area_px`, `cyto_area_px` (cell minus nucleus),
+- **Pair nuclei <-> cells and review** links the nuclei to the cells (manual
+  links kept), writes the links into the table and repaints the cell layer:
+  each cell takes the smallest `track_id` among its nuclei in every frame, so a
+  cell paired for the whole movie keeps one constant ID. A cell with no nucleus
+  gets a temporary ID from 3,500,000,000 upwards, renumbered on each pairing.
+  One Ctrl+Z puts the previous cell IDs and links back. It then opens a list of
+  multinucleated cells (marked when they sit near a division), unpaired nuclei
+  and orphan cells, with counts and the linked fraction per frame. Double-click
+  jumps to that frame and nucleus and selects the cell's label on the cell
+  layer, ready to repaint. Repaint the cell layer, then run the review again:
+  automatic links are recomputed from the masks every time.
+- **Edit cell <-> nuclei of [A]** opens a small window on the cell of nucleus
+  [A] in the current frame, listing the nuclei linked to it (`auto` or
+  `manual`; double-click jumps). Choose the range (**This frame**, **From this
+  frame on**, **Whole movie**), then **Remove selected nucleus from this cell**,
+  **Attach nucleus to this cell** (type its ID; frames where the cell is absent
+  are skipped and counted) or **Back to automatic**. Each edit is stored as a
+  manual link, survives later pairings and is undone with one Ctrl+Z.
+- On **SAVE ALL** the table gains `cell_label`, `cell_link`, `pair_status`
+  (`paired`, `multinucleated`, `unpaired`), `n_nuclei`, `cell_area_px`,
+  `cyto_area_px` (cell minus every nucleus inside it),
   the cell shape columns (`cell_perimeter`, `cell_aspect`, `cell_area_box`,
   `cell_radius_ratio`, `cell_roundness`), `cell_cii` and its variants
   (`cell_roundness_crofton`, `cell_area_box_rot`, `cell_cii_crofton`,
-  `cell_cii_rot`, `cell_cii_rot_crofton`). The relabelled cell mask is written
-  back (backed up first when backup is on) and the pairing fraction is recorded
-  in the measurement provenance.
+  `cell_cii_rot`, `cell_cii_rot_crofton`). Each cell is measured once and its
+  values repeat on the row of every nucleus linked to it: for statistics per
+  cell, drop duplicates on (`frame`, `cell_label`). The relabelled cell mask is
+  written back (backed up first when backup is on) and the pairing fraction is
+  recorded in the measurement provenance.
 
 **REFINE PAINTED CELL.** The principle comes from the reference
 mode of CloMA (labsinal/CloMA).
@@ -748,7 +779,7 @@ mode of CloMA (labsinal/CloMA).
    - a **badly segmented cell**: paint thick over it with its own ID (set it with
      the picker button in the layer controls or the label box; the `l` key is
      the curator's Link shortcut, not napari's picker). It keeps its ID.
-   - a **cell nobody segmented**: press **New cell ID (unused)** (or `m` on the
+   - a **cell nobody segmented**: press **New cell ID** (or `m` on the
      nucleus layer) and paint it. On the nucleus mask the ID comes from the
      curator's pool, so it was never used by any track.
 
@@ -786,7 +817,7 @@ jumps to its frame and selects it.
   suggests a spurious division or an appearing object; a negative one suggests a
   merge or a disappearing cell.
 
-**Open triage queue (large datasets).** Scores each track from 0 to 1 (1 =
+**Open triage queue.** Scores each track from 0 to 1 (1 =
 trustworthy) and lists the worst cells first with score and reason. The queue is
 driven by a **tracking-error score** built only from within-track inconsistencies
 — an impossible single-frame jump (likely ID swap), a temporal gap, an abrupt area
@@ -814,7 +845,7 @@ no information) and it grows back to full as you curate, so a lone uncurated
 straggler in a finished dataset becomes notable again. The dialog summary reports
 the current coverage.
 
-**Detect identity swaps (no jump).** Finds frame transitions where two nearby
+**Detect identity swaps.** Finds frame transitions where two nearby
 tracks most likely exchanged labels. A clean swap leaves no jump, no gap and
 conserves the cell count, so the per-track checks miss it; this looks instead for
 two co-existing tracks whose next-frame assignment is cheaper when **swapped** (A
@@ -852,7 +883,7 @@ dropdown selects how the position is predicted:
   bounding box, and **falls back to linear** for long gaps (> 12 frames), when
   fewer than four flanking points exist, or when `scipy` is unavailable.
 
-**Fill gaps (interpolate trajectory).** A separate tool that, instead of
+**Fill gaps.** A separate tool that, instead of
 reconnecting an existing track, **synthesizes new centroid rows** for the same
 track in the frames it was missing, using the same predictor (spline by
 default). The synthesized rows carry a position but no mask and are marked with
@@ -864,7 +895,7 @@ one, or Approve ALL. Gaps longer than the limit are skipped, on the assumption
 that a long disappearance is more likely a genuine exit/re-entry than a dropout
 worth inventing positions for.
 
-**Detect segmentation errors (morphology).** Flags cells with anomalous shape:
+**Detect segmentation errors.** Flags cells with anomalous shape:
 area far above the frame median (robust median + MAD test, factor 3.5) suggesting a
 merge; solidity below 0.85 suggesting a concave/leaked mask; eccentricity above
 0.98 suggesting a thin fragment. Opens on the Morphology tab.
@@ -872,7 +903,7 @@ merge; solidity below 0.85 suggesting a concave/leaked mask; eccentricity above
 **Export cell [A] video.** Writes a cropped `.mp4` (a 50 px window around the
 centroid) that follows [A] with its mask highlighted. Requires `imageio`.
 
-**Export presentation (screen).** Records an `.mp4` of the whole napari screen,
+**Export presentation.** Records an `.mp4` of the whole napari screen,
 frame by frame, exactly as displayed. Requires `imageio`.
 
 **SAVE ALL (atomic).** The final step. It runs a pre-save quality filter
@@ -933,7 +964,7 @@ The **Statistics** tab. All figures open in separate matplotlib windows.
   report time in minutes. Affects every temporal metric.
 - **Exclude border-touching points** — when on, removes rows where the cell
   touches the frame border (partial measurements) from every plot.
-- **Exclude interpolated (gap-filled) frames** — when on, removes the
+- **Exclude interpolated frames** — when on, removes the
   synthesized centroid rows created by the gap-fill tool from every plot and from
   the per-track summary. Off by default (including them is the point of filling a
   gap). Toggle it to generate the same centroid-based figure — migration, MSD,
@@ -942,13 +973,13 @@ The **Statistics** tab. All figures open in separate matplotlib windows.
   boxes are independent and compose.
 - **Window for accumulated export (default 7)** — the window length (in frames)
   used for the `<base>_windows.csv` accumulated table written on SAVE ALL.
-- **Plot NMA (Area vs NII, per cell-frame)** — a scatter of area (Y) against the
+- **Plot NMA** — a scatter of area (Y) against the
   Nuclear Irregularity Index (X) with **one point per (track, frame)**, so each
   nucleus contributes a point for every frame it lived; points are coloured by the
   track's final outcome. This reproduces the area-versus-NII view of the NMA
   method and is handy for spotting senescent (large, regular), apoptotic (small,
   regular) and irregular (high-NII) populations.
-- **Compare cell [A] vs dataset (by group)** — opens a **paginated** window with
+- **Compare cell [A] vs dataset** — opens a **paginated** window with
   **one metric per page** (Previous/Next), so nothing is squished. Each page shows
   the distribution of that metric as **violin/density plots** for several groups
   (All cells, Mitotic, Non-mitotic, and Control/Treated/Washout when present),
@@ -1002,7 +1033,8 @@ temporal drift shows as a color trend inside each box. Choose the quantity (Y)
 ### Trajectory plots (one line per cell)
 
 **Plot trajectories.** One line per cell, colored by final outcome (Mitosis green,
-Exit blue, Death red, Ambiguous orange), with the treatment window shaded. The
+Exit blue, Death red, Senescence purple, Ambiguous orange, old
+`Death/Senescence` brown), with the treatment window shaded. The
 type is set by **Plot type**:
 
 - **timeseries** — one quantity (`area_px`, a velocity column, `perimeter`,
@@ -1055,7 +1087,7 @@ bleed one cell's signal into another's ring.
   **recorded in the experiment folder** (a stack picked from another folder is
   copied in; a frame folder becomes one stack), so it reloads automatically in
   later sessions (recorded in `curator_meta.json`).
-- **Configure channels (color / measure)…** — re-open the tag dialog for the
+- **Configure channels…** — re-open the tag dialog for the
   channels already loaded to change a color or toggle the "measure" flag on/off
   at any time (e.g. to stop a channel from dumping its full per-compartment set
   into `<base>_features.csv`). The change takes effect on the next **SAVE ALL**
@@ -1082,7 +1114,7 @@ bleed one cell's signal into another's ring.
   Neither automatic strategy is strictly better; pick whichever matches the
   dataset's failure mode. The channel/ROI pickers refresh automatically as you
   add or remove layers.
-- **Ring geometry: ellipse-fit (vs. contour dilation)** — a checkbox switching
+- **Ring geometry: ellipse-fit** — a checkbox switching
   how the cytoplasm ring is built. Off (default) dilates the nucleus's real,
   possibly irregular contour. On, an ellipse is fitted to the nucleus
   (centroid, orientation and axis lengths) and the ring is built from the

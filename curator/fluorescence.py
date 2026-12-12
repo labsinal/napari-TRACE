@@ -214,7 +214,7 @@ def measure_intensity(channel_stack, mask, channel_name="ch",
                       background_mode="non_cell_median", use_ellipse=False,
                       neighbor_gap=NEIGHBOR_GAP_DEFAULT,
                       background_dilate=BACKGROUND_DILATE_DEFAULT,
-                      on_warning=None, cell_mask=None):
+                      on_warning=None, cell_mask=None, cell_links=None):
     """Per (frame, track_id) intensity in nucleus/ring/cell + C/N and N/C ratios.
 
     ``cell_mask`` (T x H x W, whole-cell labels where paired cells carry their
@@ -225,6 +225,11 @@ def measure_intensity(channel_stack, mask, channel_name="ch",
     measure different things (a thin perinuclear band vs the whole cytoplasm),
     so a C/N computed on one is not interchangeable with the other: compare
     both before adopting either (protocol rule 3).
+
+    ``cell_links`` ({(frame, track_id): cell label}, see curator.cells.links_dict)
+    says which cell each nucleus belongs to; needed once a cell can hold several
+    nuclei (its label is the smallest track_id). Without it the cell is looked up
+    by the nucleus' own track_id; a nucleus missing from ``cell_links`` has no cell.
 
     Columns: frame, track_id, <name>_<comp>_<stat> for comp in nuc/ring/cell and
     stat in mean/median/sum/min/max/std/p90/px, plus <name>_cn_ratio,
@@ -312,7 +317,10 @@ def measure_intensity(channel_stack, mask, channel_name="ch",
             rec[f"{channel_name}_nc_ratio"] = _ratio(nuc_med, ring_med)
             rec[f"{channel_name}_nc_ratio_mean"] = _ratio(nuc_mean, ring_mean)
             if cell_mask is not None:
-                cyto = (np.asarray(cell_mask[f]) == int(tid)) & (lab == 0)
+                c = (int(tid) if cell_links is None
+                     else int(cell_links.get((int(f), int(tid)), 0)))
+                cyto = ((np.asarray(cell_mask[f]) == c) & (lab == 0) if c
+                        else np.zeros(lab.shape, bool))
                 st = _compartment_stats(ch[cyto])
                 for s in _STATS:
                     rec[f"{channel_name}_cytocell_{s}"] = st[s]

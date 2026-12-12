@@ -32,6 +32,7 @@ from . import analysis
 from .config import (
     COL_TRACK, COL_FRAME, COL_X, COL_Y, COL_OUTCOME, COL_AREA, COL_PARENT,
     OUTCOME_MITOSIS, OUTCOME_EXIT, OUTCOME_DEATH, OUTCOME_AMBIGUOUS,
+    OUTCOME_SENESCENCE, OUTCOME_DEATH_OR_SENESCENCE,
     TREAT_TREATED, TREAT_WASHOUT,
 )
 
@@ -41,6 +42,8 @@ OUTCOME_COLORS = {
     OUTCOME_MITOSIS: "#55C57A",   # green  (Mitosis)
     OUTCOME_EXIT:    "#4C9BE8",   # blue   (Exit / left the field)
     OUTCOME_DEATH:   "#C44E52",   # red
+    OUTCOME_SENESCENCE: "#8172B2",  # purple
+    OUTCOME_DEATH_OR_SENESCENCE: "#937860",  # brown (pre-0.12, not split)
     OUTCOME_AMBIGUOUS: "#E0A030",  # amber  (Ambiguo / incerto)
     "none":          "#B0B0B0",   # grey   (uncurated)
 }
@@ -95,6 +98,7 @@ def _outcome_legend(ax):
         Line2D([0], [0], color=OUTCOME_COLORS[OUTCOME_MITOSIS], lw=2, label="Mitosis"),
         Line2D([0], [0], color=OUTCOME_COLORS[OUTCOME_EXIT], lw=2, label="Exit"),
         Line2D([0], [0], color=OUTCOME_COLORS[OUTCOME_DEATH], lw=2, label="Death"),
+        Line2D([0], [0], color=OUTCOME_COLORS[OUTCOME_SENESCENCE], lw=2, label="Senescence"),
         Line2D([0], [0], color=OUTCOME_COLORS[OUTCOME_AMBIGUOUS], lw=2, label="Ambiguo"),
     ]
     ax.legend(handles=handles, title="Identificacao", fontsize=8, loc="best")

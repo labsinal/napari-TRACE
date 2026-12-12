@@ -2,18 +2,19 @@
 Cell (whole-cell / cytoplasm) mask: pairing with nuclei, relabelling, CII.
 
 The cell mask is an UNTRACKED per-frame segmentation that covers the whole cell
-(the nucleus lies inside it). It has no identity of its own: a cell takes the
-track_id of the nucleus it holds. Pairing is therefore a pure function of the
-two stacks and is recomputed whenever it is needed (save, review), never stored
-as state -- so nucleus curation ops (merge, swap, delete...) need not know the
-cell mask exists, and a repainted cell can never carry a stale pairing.
+(the nucleus lies inside it). It has no trajectory: a cell takes the smallest
+track_id among the nuclei linked to it. The link nucleus -> cell lives in the
+table (``cell_label`` and ``cell_link`` per frame and track): "auto" links are
+recomputed from the two stacks on every pairing, "manual" links (set in the
+cell <-> nuclei window) are kept as they are.
 
 Pairing rule (per frame). For each nucleus, the cell label covering the largest
 fraction of its pixels; it qualifies if that fraction >= ``min_frac``. A cell
-claimed by two or more qualifying nuclei is a CONFLICT: none of them gets it
-(mitosis between anaphase and cytokinesis, a binucleated cell, or two cells the
-segmenter fused) and the case goes to manual review. ``min_frac`` is a free
-choice: it is recorded at save and should be swept before areas go to a meeting.
+with one nucleus is "paired"; with two or more it is "multinucleated" (a
+binucleated cell, a division before cytokinesis, or two cells the segmenter
+fused) and goes to the review list, but every nucleus is still linked to it.
+``min_frac`` is a free choice: it is recorded at save and should be swept
+before areas go to a meeting.
 
 Nothing here imports Qt or napari.
 """
@@ -23,14 +24,15 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-PAIRED, CONFLICT, UNPAIRED = "paired", "conflict", "unpaired"
+PAIRED, MULTI, UNPAIRED = "paired", "multinucleated", "unpaired"
+COL_CELL_LINK = "cell_link"          # "auto" | "manual", per (frame, track_id)
 
-# Unpaired / conflict / orphan cells are moved here on save so they can never
+# Cells holding no nucleus (orphans) are moved here on pairing so they can never
 # collide with a track_id (normal IDs < 1e9, quarantine < 1.5e9, resequencing
 # < 3e9). Re-assigned 1..k per frame on every save, so it never overflows uint32.
 CELL_UNPAIRED_BASE = 3_500_000_000
 
-CELL_COLS = ["cell_label", "pair_status", "cell_area_px", "cyto_area_px",
+CELL_COLS = ["cell_label", "pair_status", "n_nuclei", "cell_area_px", "cyto_area_px",
              "cell_perimeter", "cell_aspect", "cell_area_box",
              "cell_radius_ratio", "cell_roundness", "cell_cii",
              # bias-free variants, next to the originals (analysis.nma_descriptors)
@@ -38,94 +40,135 @@ CELL_COLS = ["cell_label", "pair_status", "cell_area_px", "cyto_area_px",
              "cell_cii_crofton", "cell_cii_rot", "cell_cii_rot_crofton"]
 
 
-def pair_frame(nuc_plane, cell_plane, min_frac=0.5):
-    """Pair the nuclei of one frame with cells.
-
-    Returns ``(pairs, orphans)``: ``pairs`` maps nucleus id -> (cell_label,
-    status); for "unpaired" cell_label is 0, for "conflict" it is the contested
-    cell (so the review can point at it). ``orphans`` is the sorted list of cell
-    labels holding no qualifying nucleus.
-    """
-    nuc = np.asarray(nuc_plane).ravel()
-    cel = np.asarray(cell_plane).ravel()
-    # Only real track IDs are nuclei: quarantined / resequencing labels (>= 1e9)
-    # left the table, so they must not claim a cell or create a conflict.
+def _best_cells(nuc, cel, min_frac):
+    """{nucleus: raw cell label, or 0 below ``min_frac``} for every real nucleus."""
     from .config import NORMAL_ID_MAX
+    nuc, cel = nuc.ravel(), cel.ravel()
+    # Only real track IDs are nuclei: quarantined / resequencing labels (>= 1e9)
+    # left the table, so they must not claim a cell.
     sel = (nuc > 0) & (nuc < NORMAL_ID_MAX)
     n_ids, n_area = np.unique(nuc[sel], return_counts=True)
     if n_ids.size == 0:
-        cells = np.unique(cel[cel > 0])
-        return {}, [int(c) for c in cells]
+        return {}
     # One 1-D key per (nucleus, cell) pixel pair: much faster than unique(axis=1).
     key = (nuc[sel].astype(np.uint64) << np.uint64(32)) | cel[sel].astype(np.uint64)
     pair_keys, pair_cnt = np.unique(key, return_counts=True)
-    pair_n = (pair_keys >> np.uint64(32)).tolist()
-    pair_c = (pair_keys & np.uint64(0xFFFFFFFF)).tolist()
-    area_of = dict(zip(n_ids.tolist(), n_area.tolist()))
     best = {}                                   # nucleus -> (count, cell)
-    for n, c, k in zip(pair_n, pair_c, pair_cnt.tolist()):
+    for n, c, k in zip((pair_keys >> np.uint64(32)).tolist(),
+                       (pair_keys & np.uint64(0xFFFFFFFF)).tolist(), pair_cnt.tolist()):
         if c > 0 and k > best.get(n, (0, 0))[0]:
             best[n] = (k, c)
-    claimed = {}                                # cell -> [nuclei]
-    pairs = {}
-    for n in n_ids.tolist():
+    out = {}
+    for n, area in zip(n_ids.tolist(), n_area.tolist()):
         k, c = best.get(n, (0, 0))
-        if c and k / area_of[n] >= min_frac:
-            claimed.setdefault(c, []).append(n)
+        out[int(n)] = int(c) if c and k / area >= min_frac else 0
+    return out
+
+
+def link_frame(nuc_plane, cell_plane, min_frac=0.5, manual=None):
+    """Link the nuclei of one frame to cells and name each cell.
+
+    ``manual`` maps nucleus -> raw cell label of this plane (0 = no cell) and
+    overrides the geometry; a label absent from the plane counts as 0. Returns
+    ``(links, orphans, old_ids, new_ids)``: ``links`` maps nucleus ->
+    (cell ID, status, n_nuclei) with cell ID = smallest linked track_id (0 when
+    unpaired); ``orphans`` are the new IDs of cells holding no nucleus
+    (CELL_UNPAIRED_BASE + 1..k); ``old_ids`` (sorted) -> ``new_ids`` is the
+    one-to-one relabel of the plane.
+    """
+    cel = np.asarray(cell_plane)
+    assign = _best_cells(np.asarray(nuc_plane), cel, min_frac)
+    old = np.unique(cel).astype(np.uint32)
+    present = set(old.tolist())
+    for n, c in (manual or {}).items():
+        if n in assign:                         # nucleus exists in this frame
+            assign[n] = int(c) if int(c) in present else 0
+    members = {}
+    for n, c in assign.items():
+        if c:
+            members.setdefault(c, []).append(n)
+    to_new = {c: min(ns) for c, ns in members.items()}
+    new = np.zeros(old.shape, np.uint32)
+    orphans, k = [], 0
+    for i, c in enumerate(old.tolist()):
+        if c == 0:
+            continue
+        if c in to_new:
+            new[i] = to_new[c]
         else:
-            pairs[int(n)] = (0, UNPAIRED)
-    for c, ns in claimed.items():
-        status = PAIRED if len(ns) == 1 else CONFLICT
-        for n in ns:
-            pairs[int(n)] = (int(c), status)
-    all_cells = np.unique(cel[cel > 0]).tolist()
-    orphans = [int(c) for c in all_cells if c not in claimed]
-    return pairs, orphans
+            k += 1
+            new[i] = CELL_UNPAIRED_BASE + k
+            orphans.append(int(new[i]))
+    links = {}
+    for n, c in assign.items():
+        if c:
+            m = len(members[c])
+            links[n] = (to_new[c], PAIRED if m == 1 else MULTI, m)
+        else:
+            links[n] = (0, UNPAIRED, 0)
+    return links, orphans, old, new
 
 
-def pair_stack(nuc_stack, cell_stack, min_frac=0.5):
-    """Pair every frame. Returns ``(pairs_df, orphans_df)``.
+def link_cells(nuc_stack, cell_stack, min_frac=0.5, manual=None):
+    """``link_frame`` over the movie. ``manual``: {(frame, track_id): cell label}.
 
-    pairs_df: frame, track_id, cell_label, pair_status (one row per nucleus).
-    orphans_df: frame, cell_label (cells holding no qualifying nucleus).
+    Returns ``(relab, links, orphans, maps)``: the relabelled cell stack; links
+    (frame, track_id, cell_label, pair_status, n_nuclei); orphans (frame,
+    cell_label); per-frame ``(old_ids, new_ids)`` for ``undo_relabel``.
     """
-    rows, orows = [], []
-    for f in range(min(len(nuc_stack), len(cell_stack))):
-        pairs, orphans = pair_frame(nuc_stack[f], cell_stack[f], min_frac)
-        rows += [(f, n, c, s) for n, (c, s) in pairs.items()]
-        orows += [(f, c) for c in orphans]
-    return (pd.DataFrame(rows, columns=["frame", "track_id", "cell_label", "pair_status"]),
-            pd.DataFrame(orows, columns=["frame", "cell_label"]))
-
-
-def relabel_cells(nuc_stack, cell_stack, min_frac=0.5, return_maps=False):
-    """Cell stack with each paired cell painted with its nucleus' track_id.
-
-    Every other cell (orphan or contested) is kept, moved to
-    CELL_UNPAIRED_BASE + 1..k within its frame. Nothing is deleted.
-    With ``return_maps`` also returns, per frame, ``(old_ids, new_ids)``: the
-    mapping is one-to-one, so ``undo_relabel`` can revert it without a copy.
-    """
-    out = np.zeros(np.shape(cell_stack), dtype=np.uint32)
-    maps = []
+    by_f = {}
+    for (f, n), c in (manual or {}).items():
+        by_f.setdefault(int(f), {})[int(n)] = int(c)
+    relab = np.zeros(np.shape(cell_stack), dtype=np.uint32)
+    rows, orows, maps = [], [], []
     for f in range(len(cell_stack)):
         plane = np.asarray(cell_stack[f])
-        pairs, _ = pair_frame(nuc_stack[f], plane, min_frac)
-        to_track = {c: n for n, (c, s) in pairs.items() if s == PAIRED}
-        uniq, inv = np.unique(plane, return_inverse=True)
-        new = np.zeros(uniq.shape, dtype=np.uint32)
-        k = 0
-        for i, c in enumerate(uniq.tolist()):
-            if c == 0:
-                continue
-            if c in to_track:
-                new[i] = to_track[c]
-            else:
-                k += 1
-                new[i] = CELL_UNPAIRED_BASE + k
-        out[f] = new[inv.reshape(plane.shape)]
-        maps.append((uniq.astype(np.uint32), new))
-    return (out, maps) if return_maps else out
+        links, orphans, old, new = link_frame(nuc_stack[f], plane, min_frac, by_f.get(f))
+        relab[f] = new[np.searchsorted(old, plane)]
+        rows += [(f, n, c, s, m) for n, (c, s, m) in links.items()]
+        orows += [(f, c) for c in orphans]
+        maps.append((old, new))
+    return (relab,
+            pd.DataFrame(rows, columns=["frame", "track_id", "cell_label",
+                                        "pair_status", "n_nuclei"]),
+            pd.DataFrame(orows, columns=["frame", "cell_label"]),
+            maps)
+
+
+def manual_links(df):
+    """{(frame, track_id): cell_label} for the rows linked by hand."""
+    from .config import COL_TRACK, COL_FRAME
+    if df is None or COL_CELL_LINK not in df.columns or "cell_label" not in df.columns:
+        return {}
+    m = df[df[COL_CELL_LINK] == "manual"]
+    return {(int(f), int(t)): int(c) for f, t, c in
+            zip(m[COL_FRAME], m[COL_TRACK], m["cell_label"].fillna(0))}
+
+
+def apply_links(df, links):
+    """Write the links into the table; ``cell_link`` missing -> "auto"."""
+    from .config import COL_TRACK, COL_FRAME
+    out = df.drop(columns=[c for c in CELL_COLS if c in df.columns])
+    out = out.merge(links.rename(columns={"frame": COL_FRAME, "track_id": COL_TRACK}),
+                    on=[COL_TRACK, COL_FRAME], how="left")
+    out["cell_label"] = out["cell_label"].fillna(0).astype(np.int64)
+    if COL_CELL_LINK not in out.columns:
+        out[COL_CELL_LINK] = "auto"
+    out[COL_CELL_LINK] = out[COL_CELL_LINK].fillna("auto")
+    return out
+
+
+def links_dict(links):
+    """{(frame, track_id): cell_label} from a links table (for fluorescence)."""
+    return {(int(f), int(t)): int(c) for f, t, c in
+            zip(links["frame"], links["track_id"], links["cell_label"])}
+
+
+def relabel_cells(nuc_stack, cell_stack, min_frac=0.5, return_maps=False, manual=None):
+    """Cell stack named after its nuclei (see ``link_cells``). Nothing is deleted.
+    With ``return_maps`` also the per-frame maps for ``undo_relabel``."""
+    relab, _, _, maps = link_cells(nuc_stack, cell_stack, min_frac, manual)
+    return (relab, maps) if return_maps else relab
 
 
 def undo_relabel(cell_stack, maps):
@@ -136,61 +179,52 @@ def undo_relabel(cell_stack, maps):
         cell_stack[f] = old[order][np.clip(idx, 0, len(new) - 1)]
 
 
-def cell_table(nuc_stack, cell_stack, min_frac=0.5, relabelled=None):
-    """Per (frame, track_id) pairing + whole-cell morphometry + CII.
+def cell_table(relab, links, nuc_stack):
+    """Per (frame, track_id) link + whole-cell morphometry + CII.
 
     The CII (Cellular Irregularity Index, Quaiato de Oliveira et al. 2025, FEBS
     J, doi:10.1111/febs.70339; CellMorph spreadsheet column H) is
     ``Aspect - AreaBox + RadiusRatio + Roundness`` on raw values -- the same
-    formula as the NII, so it reuses ``analysis.nuclear_morphometry`` on the
-    relabelled cell mask. Same caveat: the bounding box is image-axis aligned,
-    so cell_area_box (and the CII) partly follows the cell's orientation.
+    formula as the NII, so it reuses ``analysis.nma_descriptors``. Same caveat:
+    the axis-aligned bounding box partly follows the cell's orientation.
 
-    Shape columns are filled only for "paired" rows; conflict/unpaired rows
-    carry the status and NaN. cyto_area_px = cell pixels not covered by that
-    nucleus. ``relabelled`` (the output of relabel_cells for the same inputs)
-    can be passed to avoid computing it twice.
+    Each cell is measured once and the values repeat on the row of every nucleus
+    linked to it (``n_nuclei`` says how many); per-cell statistics must drop
+    duplicates on (frame, cell_label). cyto_area_px = cell pixels covered by no
+    nucleus. Unpaired rows carry NaN.
     """
     from . import analysis
-    pairs, _ = pair_stack(nuc_stack, cell_stack, min_frac)
-    if pairs.empty:
-        return pd.DataFrame(columns=["frame", "track_id"] + CELL_COLS)
-    relab = (relabel_cells(nuc_stack, cell_stack, min_frac)
-             if relabelled is None else relabelled)
     from skimage.measure import regionprops
-    rows = []
-    for f in range(len(relab)):
-        plane = np.where(relab[f] < CELL_UNPAIRED_BASE, relab[f], 0)
-        if plane.any():
-            rows += [{"frame": f, "track_id": int(r.label),
-                      **analysis.nma_descriptors(r)} for r in regionprops(plane)]
     ren = {"area_px": "cell_area_px", "perimeter": "cell_perimeter",
            "aspect": "cell_aspect", "area_box": "cell_area_box",
            "radius_ratio": "cell_radius_ratio", "roundness": "cell_roundness",
            "nii": "cell_cii", "roundness_crofton": "cell_roundness_crofton",
            "area_box_rot": "cell_area_box_rot", "nii_crofton": "cell_cii_crofton",
            "nii_rot": "cell_cii_rot", "nii_rot_crofton": "cell_cii_rot_crofton"}
-    m = pd.DataFrame(rows, columns=["frame", "track_id"] + list(ren))
-    m = m.rename(columns=ren)
-    overlap = []
+    rows, ov = [], []
     for f in range(len(relab)):
-        n, r = np.asarray(nuc_stack[f]), relab[f]
-        same = (n > 0) & (n == r)
-        ids, cnt = np.unique(n[same], return_counts=True)
-        overlap += [(f, int(i), int(k)) for i, k in zip(ids, cnt)]
-    ov = pd.DataFrame(overlap, columns=["frame", "track_id", "_nuc_in_cell"])
-    out = pairs.merge(m, on=["frame", "track_id"], how="left")
-    out = out.merge(ov, on=["frame", "track_id"], how="left")
-    out["cyto_area_px"] = out["cell_area_px"] - out["_nuc_in_cell"].fillna(0)
+        plane = np.where(relab[f] < CELL_UNPAIRED_BASE, relab[f], 0)
+        if not plane.any():
+            continue
+        rows += [{"frame": f, "cell_label": int(r.label), **analysis.nma_descriptors(r)}
+                 for r in regionprops(plane)]
+        ids, cnt = np.unique(plane[(plane > 0) & (np.asarray(nuc_stack[f]) > 0)],
+                             return_counts=True)
+        ov += [(f, int(i), int(k)) for i, k in zip(ids, cnt)]
+    m = pd.DataFrame(rows, columns=["frame", "cell_label"] + list(ren)).rename(columns=ren)
+    o = pd.DataFrame(ov, columns=["frame", "cell_label", "_nuc_px"])
+    out = links.merge(m, on=["frame", "cell_label"], how="left")
+    out = out.merge(o, on=["frame", "cell_label"], how="left")
+    out["cyto_area_px"] = out["cell_area_px"] - out["_nuc_px"].fillna(0)
     return out[["frame", "track_id"] + CELL_COLS]
 
 
 def paired_fraction_per_frame(pairs_df):
-    """Fraction of nuclei paired in each frame (alignment check)."""
+    """Fraction of nuclei linked to a cell in each frame (alignment check)."""
     if pairs_df.empty:
         return pd.Series(dtype=float)
     return pairs_df.groupby("frame")["pair_status"].apply(
-        lambda s: float((s == PAIRED).mean()))
+        lambda s: float(s.isin([PAIRED, MULTI]).mean()))
 
 
 def near_division(df, track_ids, frame, window=3):

@@ -52,7 +52,8 @@ import pandas as pd
 from . import analysis
 from .config import (COL_TRACK, COL_FRAME, COL_X, COL_Y, COL_OUTCOME, COL_PARENT,
                      COL_AREA, COL_BORDER, FINAL_OUTCOMES, OUTCOME_EXIT,
-                     OUTCOME_DEATH, NON_FLAG_VALUES, is_quarantined_id)
+                     OUTCOME_DEATH, NON_FLAG_VALUES, is_quarantined_id,
+                     OUTCOME_DEATH_OR_SENESCENCE)
 
 
 # Local-anomaly penalty weights (within-track red flags the population can't
@@ -280,7 +281,7 @@ def _outcome_coherence_penalty(g, last_movie_frame):
     if COL_OUTCOME in g:
         vals = [str(v) for v in g[COL_OUTCOME] if str(v) not in ("", "nan", "None")]
         oc = vals[0] if vals else ""
-    if oc not in (OUTCOME_EXIT, OUTCOME_DEATH):
+    if oc not in (OUTCOME_EXIT, OUTCOME_DEATH, OUTCOME_DEATH_OR_SENESCENCE):
         return 0.0, None
 
     last_frame = int(g[COL_FRAME].iloc[-1])
@@ -294,7 +295,7 @@ def _outcome_coherence_penalty(g, last_movie_frame):
         if not touches_border and not vanished:
             return DEFAULT_WEIGHTS["outcome_incoherent"], \
                 "Exit but stays in-frame to the end (no border, no vanish)"
-    elif oc == OUTCOME_DEATH:
+    else:                                    # Death (or pre-0.12 Death/Senescence)
         if COL_AREA in g and len(g) >= 4:
             areas = g[COL_AREA].to_numpy(dtype=float)
             end = np.nanmedian(areas[-3:])

@@ -22,11 +22,11 @@ from curator.config import Thresholds
 from curator.state import CuratorState
 
 
-def _session(work, T=4, H=64, W=96):
+def _session(work, T=4, H=64, W=96, cell=True):
     nuc = np.zeros((T, H, W), np.uint32)
     cel = np.zeros((T, H, W), np.uint32)
     nuc[:, 10:16, 10:16] = 1; cel[:, 4:24, 4:24] = 7          # paired
-    nuc[:, 10:16, 40:46] = 2; nuc[:, 10:16, 60:66] = 3       # conflict
+    nuc[:, 10:16, 40:46] = 2; nuc[:, 10:16, 60:66] = 3       # multinucleated
     cel[:, 4:24, 34:72] = 9
     nuc[:, 40:46, 80:86] = 4                                  # unpaired
     cel[:, 40:60, 4:20] = 11                                  # orphan
@@ -36,9 +36,12 @@ def _session(work, T=4, H=64, W=96):
     mask_path = os.path.join(work, "mask.tif")
     pd.DataFrame(rows).to_csv(csv, index=False)
     tifffile.imwrite(mask_path, nuc)
-    tifffile.imwrite(os.path.join(work, "wc.tif"), cel)
+    meta = {"source_folder": "x"}
+    if cell:
+        tifffile.imwrite(os.path.join(work, "wc.tif"), cel)
+        meta["cell_mask"] = {"file": "wc.tif", "min_frac": 0.5}
     with open(os.path.join(work, "curator_meta.json"), "w") as fh:
-        json.dump({"source_folder": "x", "cell_mask": {"file": "wc.tif", "min_frac": 0.5}}, fh)
+        json.dump(meta, fh)
     return csv, mask_path, T
 
 
@@ -94,6 +97,7 @@ def main():
     viewer.layers.selection.active = C
     viewer.window._qt_viewer._key_map_handler.press_key("Control-Z")
     assert (C.data == raw).all(), "Ctrl+Z did not restore the cell IDs"
+    assert "cell_label" not in state.df.columns, "Ctrl+Z did not revert the table"
     _click("Pair nuclei <-> cells")
 
     # -- focus modes carry the cell layer along (same track IDs after pairing)
@@ -109,7 +113,7 @@ def main():
     _click("Lineage focus: OFF")
     X = viewer.layers["whole_cell_mask_focus"]
     assert X.visible and not C.visible
-    assert set(np.unique(X.data)) == {0, 1}, "cell x-ray must hold only the family"
+    assert set(np.unique(X.data)) == {0, 1, 2}, "cell x-ray must hold the family's cells"
     _click("Lineage focus: ON")
     assert C.visible and not X.visible
     state.df.loc[state.df["track_id"] == 2, "parent_id"] = -1
@@ -119,13 +123,13 @@ def main():
     out = pd.read_csv(csv)
     assert all(c in out.columns for c in cells.CELL_COLS)
     st = out.groupby("track_id")["pair_status"].first().to_dict()
-    assert st == {1: "paired", 2: "conflict", 3: "conflict", 4: "unpaired"}, st
+    assert st == {1: "paired", 2: "multinucleated", 3: "multinucleated", 4: "unpaired"}, st
     saved = tifffile.imread(os.path.join(work, "wc.tif"))
-    assert set(np.unique(saved[0])) == {0, 1, cells.CELL_UNPAIRED_BASE + 1,
-                                        cells.CELL_UNPAIRED_BASE + 2}
+    assert set(np.unique(saved[0])) == {0, 1, 2, cells.CELL_UNPAIRED_BASE + 1}
+    assert (out["cell_link"] == "auto").all() and (out.loc[out.track_id == 3, "cell_label"] == 2).all()
     feats = [f for f in os.listdir(os.path.join(work, "exports")) if f.endswith("_features.csv")]
     fe = pd.read_csv(os.path.join(work, "exports", feats[0]))
-    assert fe["cell_cii"].notna().sum() == T and "cell_cii_rot_crofton" in fe
+    assert fe["cell_cii"].notna().sum() == 3 * T and "cell_cii_rot_crofton" in fe
     prov = json.load(open(os.path.join(work, "exports", "tracks_measurement_provenance.json")))
     assert prov["whole_cell_mask"]["pairing_min_nucleus_fraction"] == 0.5
     _click("SAVE ALL")
@@ -170,8 +174,108 @@ def main():
     assert not ((state.df["frame"] == 0) & (state.df["track_id"] == new)).any()
     press("Control-Z"); press("Control-Z")              # then the two brush strokes
     assert (state.mask[0] == before).all(), "Ctrl+Z did not undo the brush"
+    # -- cell <-> nuclei window: take nucleus 3 out of cell 2 from frame 1 on,
+    #    then undo with one Ctrl+Z
+    _click("Pair nuclei <-> cells")
+    for sb in QApplication.allWidgets():
+        if type(sb).__name__ == "QLargeIntSpinBox" and sb.maximum() == 2_000_000_000:
+            sb.setValue(2)
+    _click("Edit cell <-> nuclei")
+    ed = [w for w in QApplication.topLevelWidgets()
+          if w.windowTitle().startswith("Cell <-> nuclei")][0]
+    assert sorted(ed.lst.item(i).data(256) for i in range(ed.lst.count())) == [2, 3]
+    viewer.dims.set_current_step(0, 1)
+    ed.refresh()
+    ed.scope.setCurrentText("From this frame on")
+    ed.lst.setCurrentRow([ed.lst.item(i).data(256) for i in range(ed.lst.count())].index(3))
+    ed._detach()
+    d = state.df.set_index(["frame", "track_id"])
+    assert d.loc[(0, 3), "cell_label"] == 2 and d.loc[(0, 3), "cell_link"] == "auto"
+    assert all(d.loc[(f, 3), "cell_label"] == 0 and d.loc[(f, 3), "cell_link"] == "manual"
+               for f in range(1, T))
+    assert all(d.loc[(f, 2), "pair_status"] == "paired" for f in range(1, T))
+    _click("Pair nuclei <-> cells")                     # manual link survives a re-pair
+    assert (state.df.loc[(state.df.track_id == 3) & (state.df.frame >= 1), "cell_label"] == 0).all()
+    viewer.layers.selection.active = C
+    press("Control-Z"); press("Control-Z")              # undo re-pair, then the edit
+    d = state.df.set_index(["frame", "track_id"])
+    assert all(d.loc[(f, 3), "cell_label"] == 2 for f in range(T)), "Ctrl+Z did not undo the edit"
+    viewer.close()
     print("UI SMOKE OK", work)
+
+
+def main_without_cells():
+    work = tempfile.mkdtemp()
+    csv, mask_path, T = _session(work, cell=False)
+    df, masks, images, *_ = data_io.load_data(csv, mask_path, mask_path, None)
+    state = CuratorState(df, masks)
+    from curator import ui
+    viewer = ui.build_viewer(state, images.astype(np.uint16), csv, mask_path, work,
+                             treat.default_config(), Thresholds(min_valid_frames=1), None)
+    assert "whole_cell_mask" not in viewer.layers
+    _click("Edit cell <-> nuclei")                       # only warns
+    _click("Focus mode: OFF")                            # no cell layer to touch
+    _click("SAVE ALL")
+    out = pd.read_csv(csv)
+    assert not {"cell_label", "cell_link", "pair_status", "n_nuclei"} & set(out.columns)
+    viewer.close()
+    print("UI SMOKE (no cell mask) OK", work)
+
+
+def main_old_session():
+    """A table and cell mask saved by 0.11: 'conflict' status, no cell_link, the
+    conflict cell parked at CELL_UNPAIRED_BASE. Pressing Pair must upgrade it."""
+    from qtpy.QtWidgets import QApplication
+    work = tempfile.mkdtemp()
+    csv, mask_path, T = _session(work)
+    B = cells.CELL_UNPAIRED_BASE
+    wc = tifffile.imread(os.path.join(work, "wc.tif"))
+    wc[wc == 7], wc[wc == 9], wc[wc == 11] = 1, B + 1, B + 2
+    tifffile.imwrite(os.path.join(work, "wc.tif"), wc)
+    old = pd.read_csv(csv)
+    old["cell_label"] = old["track_id"].map({1: 1}).fillna(0).astype(int)
+    old["pair_status"] = old["track_id"].map(
+        {1: "paired", 2: "conflict", 3: "conflict", 4: "unpaired"})
+    old.to_csv(csv, index=False)
+    df, masks, images, *_ = data_io.load_data(csv, mask_path, mask_path, None)
+    state = CuratorState(df, masks)
+    from curator import ui
+    viewer = ui.build_viewer(state, images.astype(np.uint16), csv, mask_path, work,
+                             treat.default_config(), Thresholds(min_valid_frames=1), None)
+    _click("Pair nuclei <-> cells")
+    d = state.df.set_index(["frame", "track_id"])
+    for f in range(T):
+        for tid in (2, 3):
+            assert d.loc[(f, tid), "cell_label"] == 2, d.loc[(f, tid)]
+            assert d.loc[(f, tid), "pair_status"] == "multinucleated"
+            assert d.loc[(f, tid), "cell_link"] == "auto"
+    for sb in QApplication.allWidgets():
+        if type(sb).__name__ == "QLargeIntSpinBox" and sb.maximum() == 2_000_000_000:
+            sb.setValue(3)
+    _click("Edit cell <-> nuclei")
+    ed = [w for w in QApplication.topLevelWidgets()
+          if w.windowTitle() == "Cell <-> nuclei of 3"][0]
+    assert sorted(ed.lst.item(i).data(256) for i in range(ed.lst.count())) == [2, 3]
+    # attach nucleus 4 to cell 2 for the whole movie, with the cell erased in
+    # the last frame: that frame is skipped and reported
+    C = viewer.layers["whole_cell_mask"]
+    C.data[T - 1][C.data[T - 1] == 2] = 0
+    ed.scope.setCurrentText("Whole movie")
+    ed.id_spin.setValue(4)
+    ed._attach()
+    assert "1 skipped" in ed.status.text(), ed.status.text()
+    d = state.df.set_index(["frame", "track_id"])
+    assert all(d.loc[(f, 4), "cell_label"] == 2 for f in range(T - 1))
+    assert d.loc[(T - 1, 4), "cell_label"] == 0
+    ed.lst.setCurrentRow([ed.lst.item(i).data(256) for i in range(ed.lst.count())].index(4))
+    ed._auto()                                           # back to automatic
+    assert (state.df.loc[state.df.track_id == 4, "cell_link"] == "auto").all()
+    assert (state.df.loc[state.df.track_id == 4, "cell_label"] == 0).all()
+    viewer.close()
+    print("UI SMOKE (0.11 session) OK", work)
 
 
 if __name__ == "__main__":
     main()
+    main_without_cells()
+    main_old_session()

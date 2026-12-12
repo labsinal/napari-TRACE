@@ -22,11 +22,12 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 from . import lineage
-from .config import COL_TRACK, COL_FRAME
+from .config import (COL_TRACK, COL_FRAME, COL_OUTCOME, OUTCOME_EXIT, OUTCOME_DEATH,
+                     OUTCOME_SENESCENCE, OUTCOME_DEATH_OR_SENESCENCE)
 
 
 def lineage_tree_figure(df, max_families=60, max_nodes=400,
-                        include_singles=False):
+                        include_singles=False, time_table=None):
     """Draw cell lineage trees, biggest families first.
 
     Parameters
@@ -38,6 +39,16 @@ def lineage_tree_figure(df, max_families=60, max_nodes=400,
         this is reached, so the figure stays legible and fast.
     include_singles : bool
         Include one-cell families (flagged but with no parent/children).
+    time_table : DataFrame, optional
+        curator.timeaxis table (``frame``, ``tempo_h``): the y axis is then in
+        real hours instead of frames.
+
+    The y axis is time: each dot is where the cell first appears and its line
+    runs to its last frame; links are right angles. Colour is how long the cell
+    was seen (blue short, red long). A cell still there in the last frame ends in
+    an arrow and one that left the field a bar (both times are only a minimum);
+    one that died ends in an X, a senescent one in a square, a pre-0.12
+    "Death/Senescence" in a plus. Lines ending in a division have no mark.
     Returns the matplotlib Figure, or None if there is nothing to draw.
     """
     groups = lineage.classify_lineage(df)
@@ -76,82 +87,143 @@ def lineage_tree_figure(df, max_families=60, max_nodes=400,
     n_families_total = len(families)
     truncated = len(selected_roots) < n_families_total
 
-    # Layout only the selected families.
+    # Time of each cell: first and last frame it appears in (hours when a time
+    # table is given). The y axis is that time, so a dot sits where the cell is
+    # born and its vertical line runs until it divides, dies or the movie ends.
+    span = df.groupby(COL_TRACK)[COL_FRAME].agg(["min", "max"])
+    # How each line ends: an X if the cell died, a bar if it left the field, an
+    # arrow if it is still there in the last frame (exit and arrow are censored:
+    # the cell was alive when it stopped being seen, its time is a minimum).
+    last_frame = int(df[COL_FRAME].max())
+    fate = (df.sort_values(COL_FRAME).groupby(COL_TRACK)[COL_OUTCOME].last()
+            if COL_OUTCOME in df.columns else None)
+    fates = dict(fate.items()) if fate is not None else {}
+    def _with(outcome):
+        return {int(k) for k, o in fates.items() if o == outcome}
+    died, left = _with(OUTCOME_DEATH), _with(OUTCOME_EXIT)
+    senescent, either = _with(OUTCOME_SENESCENCE), _with(OUTCOME_DEATH_OR_SENESCENCE)
+    alive = {int(k) for k, m in span["max"].items()
+             if int(m) == last_frame and int(k) not in died | left | senescent | either}
+    if time_table is not None:
+        hours = time_table.set_index("frame")["tempo_h"]
+        span = span.apply(lambda col: col.map(hours))
+        unit = "h"
+    else:
+        unit = "frame"
+    t0 = {int(k): float(v) for k, v in span["min"].items()}
+    t1 = {int(k): float(v) for k, v in span["max"].items()}
+
+    # x layout: leaves left to right, a parent centred over its children.
     sys.setrecursionlimit(max(10000, sys.getrecursionlimit()))
-    pos_x, pos_y, visited = {}, {}, set()
+    pos_x, visited = {}, set()
     leaf_x = [0]
 
-    def layout_node(node, depth):
+    def layout_node(node):
         if node in visited:
             return
         visited.add(node)
-        pos_y[node] = -depth
-        children = children_of.get(node, [])
+        children = [c for c in children_of.get(node, []) if c in t0]
         if not children:
             pos_x[node] = leaf_x[0]
             leaf_x[0] += 1
         else:
             for c in children:
-                layout_node(c, depth + 1)
+                layout_node(c)
             xs = [pos_x[c] for c in children if c in pos_x]
             pos_x[node] = sum(xs) / len(xs) if xs else leaf_x[0]
             if not xs:
                 leaf_x[0] += 1
 
     for r in selected_roots:
-        layout_node(r, 0)
-        leaf_x[0] += 1
+        if r in t0:
+            layout_node(r)
+            leaf_x[0] += 1
 
-    drawn = [n for n in pos_x]  # nodes actually positioned
+    drawn = [n for n in pos_x if n in t0]
+    if not drawn:
+        return None
     fig, ax = plt.subplots(figsize=(12, 8))
     title = "Cell lineages"
     if truncated:
         title += f" (showing {len(selected_roots)} of {n_families_total} families, biggest first)"
     ax.set_title(title, fontsize=15, fontweight="bold", pad=20)
 
-    # Edges: collect all segments, draw with one LineCollection (fast).
     from matplotlib.collections import LineCollection
-    segments = []
+    from matplotlib.colors import Normalize
+    life = np.array([t1[n] - t0[n] for n in drawn], dtype=float)
+    norm = Normalize(vmin=float(life.min()), vmax=float(max(life.max(), life.min() + 1e-9)))
+    cmap = plt.get_cmap("coolwarm")        # blue = short life, red = long
+
+    # Life lines: one vertical segment per cell, birth -> last appearance.
+    ax.add_collection(LineCollection(
+        [[(pos_x[n], t0[n]), (pos_x[n], t1[n])] for n in drawn],
+        colors=cmap(norm(life)), linewidths=3.0, zorder=1))
+    # Division links, right angles only: across at the parent's last time,
+    # then down to the daughter's birth.
+    links = []
     for p, children in children_of.items():
         if p not in pos_x:
             continue
         for c in children:
             if c in pos_x:
-                segments.append([(pos_x[p], pos_y[p]), (pos_x[c], pos_y[c])])
-    if segments:
-        ax.add_collection(LineCollection(segments, colors="gray",
-                                         linewidths=2.0, zorder=1))
+                links.append([(pos_x[p], t1[p]), (pos_x[c], t1[p]), (pos_x[c], t0[c])])
+    if links:
+        ax.add_collection(LineCollection(links, colors="gray", linewidths=1.5, zorder=1))
 
-    # Nodes: ONE vectorized scatter for all of them (the key speedup).
-    if drawn:
-        xs = np.array([pos_x[n] for n in drawn], dtype=float)
-        ys = np.array([pos_y[n] for n in drawn], dtype=float)
-        # Scale marker size down as the node count grows, so a big tree stays
-        # readable instead of a wall of overlapping blobs.
-        s = 1200 if len(drawn) <= 60 else (500 if len(drawn) <= 200 else 150)
-        ax.scatter(xs, ys, s=s, c="#ADD8E6", edgecolors="#2C3E50",
-                   linewidth=2.0, zorder=2)
-        # Labels: the genealogy path (1 -> 1.1, 1.2 -> 1.1.1 ...) derived from
-        # parent_id, NOT the raw track_id. This is purely a display translation;
-        # IDs and the mask are never rewritten. The real track_id is shown small
-        # underneath (when the tree is small enough to read) so cells can still be
-        # located in the curator.
-        hlabels = lineage.hierarchical_labels(df)
-        if len(drawn) <= 200:
-            fs = 12 if len(drawn) <= 60 else 8
-            show_ids = len(drawn) <= 60
-            for n in drawn:
-                ax.text(pos_x[n], pos_y[n], hlabels.get(n, str(n)),
-                        ha="center", va="center", fontsize=fs,
-                        fontweight="bold", color="#1A252F", zorder=3)
-                if show_ids:
-                    ax.text(pos_x[n], pos_y[n] - 0.28, f"id {n}", ha="center",
-                            va="center", fontsize=6, color="#5D6D7E", zorder=3)
+    # Nodes: ONE vectorized scatter for all of them (the key speedup), at birth.
+    xs = np.array([pos_x[n] for n in drawn], dtype=float)
+    ys = np.array([t0[n] for n in drawn], dtype=float)
+    # Scale marker size down as the node count grows, so a big tree stays
+    # readable instead of a wall of overlapping blobs.
+    s = 1200 if len(drawn) <= 60 else (500 if len(drawn) <= 200 else 150)
+    sc = ax.scatter(xs, ys, s=s, c=life, cmap=cmap, norm=norm,
+                    edgecolors="#2C3E50", linewidth=2.0, zorder=2)
+    cb = fig.colorbar(sc, ax=ax, fraction=0.03, pad=0.02)
+    cb.set_label(f"time alive in the movie ({unit}s)")
+    # End marks, coloured like the cell's line.
+    from matplotlib.lines import Line2D
+    handles = []
+    for group, marker, text in ((alive, "v", "still there at the end of the movie"),
+                                (left, "_", "left the field"),
+                                (died, "x", "died"),
+                                (senescent, "s", "senescent"),
+                                (either, "+", "died or senescent (pre-0.12 label, re-flag)")):
+        sel = [n for n in drawn if n in group]
+        if not sel:
+            continue
+        ax.scatter([pos_x[n] for n in sel], [t1[n] for n in sel], marker=marker,
+                   s=260, c=[t1[n] - t0[n] for n in sel], cmap=cmap, norm=norm,
+                   linewidths=3.0, zorder=2)
+        handles.append(Line2D([], [], color="#2C3E50", marker=marker, linestyle="",
+                              markersize=11, markeredgewidth=3, label=text))
+    if handles:
+        ax.legend(handles=handles, loc="lower right", frameon=False, fontsize=9)
+    # Labels: the genealogy path (1 -> 1.1, 1.2 -> 1.1.1 ...) derived from
+    # parent_id, NOT the raw track_id. This is purely a display translation;
+    # IDs and the mask are never rewritten. The real track_id is shown small
+    # underneath (when the tree is small enough to read) so cells can still be
+    # located in the curator.
+    hlabels = lineage.hierarchical_labels(df)
+    if len(drawn) <= 200:
+        fs = 12 if len(drawn) <= 60 else 8
+        show_ids = len(drawn) <= 60
+        for n in drawn:
+            ax.text(pos_x[n], t0[n], hlabels.get(n, str(n)),
+                    ha="center", va="center", fontsize=fs,
+                    fontweight="bold", color="#1A252F", zorder=3)
+            if show_ids:
+                ax.annotate(f"id {n}", (pos_x[n], t0[n]), xytext=(24, 0),
+                            textcoords="offset points", ha="left", va="center",
+                            fontsize=8, color="#5D6D7E", zorder=3)
 
     # Set limits explicitly (LineCollection/scatter don't autoscale reliably).
-    if drawn:
-        ax.set_xlim(min(xs) - 1, max(xs) + 1)
-        ax.set_ylim(min(ys) - 1, max(ys) + 1)
-    ax.axis("off")
+    ends = [t1[n] for n in drawn]
+    pad = max(1.0, 0.05 * (max(ends) - min(ys)))
+    ax.set_xlim(min(xs) - 1, max(xs) + 1)
+    ax.set_ylim(max(ends) + pad, min(ys) - pad)      # time runs downwards
+    ax.set_ylabel(f"time ({'hours' if unit == 'h' else 'frame'})")
+    ax.set_xticks([])
+    for side in ("top", "right", "bottom"):
+        ax.spines[side].set_visible(False)
     fig.tight_layout()
     return fig

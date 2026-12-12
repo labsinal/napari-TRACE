@@ -15,7 +15,7 @@ import numpy as np
 
 from qtpy.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QListWidget, QListWidgetItem,
-    QLabel, QPushButton, QTabWidget, QWidget, QSpinBox,
+    QLabel, QPushButton, QTabWidget, QWidget, QSpinBox, QComboBox,
 )
 from qtpy.QtCore import Qt
 
@@ -233,6 +233,108 @@ class CellPairingDialog(QDialog):
         btn_close = QPushButton("Close")
         btn_close.clicked.connect(self.accept)
         layout.addWidget(btn_close)
+
+
+class CellNucleiDialog(QDialog):
+    """Which nuclei belong to the cell of nucleus [A] in the current frame.
+
+    Like the lineage editor: it only reads ``state.df`` (``cell_label`` and
+    ``cell_link``) and delegates every change to ``edit_cb``, which records a
+    manual link over the chosen frame range, re-pairs and registers one Ctrl+Z.
+    """
+
+    SCOPES = ("This frame", "From this frame on", "Whole movie")
+
+    def __init__(self, parent, state, tid, frame_cb, edit_cb, jump_cb):
+        super().__init__(parent)
+        self.setWindowTitle(f"Cell <-> nuclei of {int(tid)}")
+        self.state, self.tid = state, int(tid)
+        self.frame_cb, self.edit_cb, self.jump_cb = frame_cb, edit_cb, jump_cb
+        self.resize(420, 460)
+        v = QVBoxLayout(self)
+        self.header = QLabel("")
+        self.header.setWordWrap(True)
+        v.addWidget(self.header)
+        v.addWidget(QLabel("Nuclei in this cell (double-click to jump):"))
+        self.lst = QListWidget()
+        self.lst.itemDoubleClicked.connect(
+            lambda it: self.jump_cb(self.frame_cb(), it.data(Qt.UserRole)))
+        v.addWidget(self.lst)
+        srow = QHBoxLayout()
+        srow.addWidget(QLabel("Apply to:"))
+        self.scope = QComboBox()
+        self.scope.addItems(self.SCOPES)
+        srow.addWidget(self.scope)
+        v.addLayout(srow)
+        b_det = QPushButton("Remove selected nucleus from this cell")
+        b_det.clicked.connect(self._detach)
+        b_auto = QPushButton("Back to automatic")
+        b_auto.clicked.connect(self._auto)
+        v.addWidget(b_det)
+        v.addWidget(b_auto)
+        irow = QHBoxLayout()
+        irow.addWidget(QLabel("Nucleus ID:"))
+        self.id_spin = QSpinBox()
+        self.id_spin.setRange(0, 2_000_000_000)
+        irow.addWidget(self.id_spin)
+        b_att = QPushButton("Attach nucleus to this cell")
+        b_att.clicked.connect(self._attach)
+        irow.addWidget(b_att)
+        v.addLayout(irow)
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+        v.addWidget(self.status)
+        b_close = QPushButton("Close")
+        b_close.clicked.connect(self.accept)
+        v.addWidget(b_close)
+        self.refresh()
+
+    def _cell(self):
+        df, f = self.state.df, self.frame_cb()
+        if "cell_label" not in df.columns:
+            return f, 0
+        row = df[(df[COL_FRAME] == f) & (df[COL_TRACK] == self.tid)]
+        return f, (int(row["cell_label"].iloc[0]) if not row.empty else 0)
+
+    def refresh(self):
+        f, c = self._cell()
+        df = self.state.df
+        self.lst.clear()
+        if not c:
+            self.header.setText(f"Frame {f}: nucleus {self.tid} has no cell. Open this "
+                                f"window on a nucleus of the target cell to attach it.")
+            return
+        here = df[(df[COL_FRAME] == f) & (df["cell_label"] == c)]
+        kind = "multinucleated" if len(here) > 1 else "one nucleus"
+        self.header.setText(f"Frame {f}: cell {c} ({kind}).")
+        link = here["cell_link"] if "cell_link" in here.columns else ["auto"] * len(here)
+        for n, k in zip(here[COL_TRACK], link):
+            it = QListWidgetItem(f"nucleus {int(n)}  ({k})")
+            it.setData(Qt.UserRole, int(n))
+            self.lst.addItem(it)
+
+    def _run(self, action, nucleus):
+        f, c = self._cell()
+        if action == "attach" and not c:
+            return self.status.setText("Nucleus [A] has no cell in this frame.")
+        if not nucleus:
+            return self.status.setText("Select a nucleus (or type its ID).")
+        self.status.setText(self.edit_cb(action, int(nucleus), c,
+                                         self.scope.currentText(), f))
+        self.refresh()
+
+    def _selected(self):
+        it = self.lst.currentItem()
+        return it.data(Qt.UserRole) if it is not None else 0
+
+    def _detach(self):
+        self._run("detach", self._selected())
+
+    def _auto(self):
+        self._run("auto", self._selected())
+
+    def _attach(self):
+        self._run("attach", self.id_spin.value())
 
 
 class RelinkDialog(QDialog):
@@ -617,7 +719,7 @@ class LineageEditorDialog(QDialog):
         v.addWidget(self.header)
 
         # -- parent (mother) --
-        v.addWidget(QLabel("Parent (mother):"))
+        v.addWidget(QLabel("Parent:"))
         self.parent_label = QLabel("")
         self.parent_label.setWordWrap(True)
         v.addWidget(self.parent_label)
@@ -625,7 +727,7 @@ class LineageEditorDialog(QDialog):
         self.btn_jump_parent = QPushButton("Jump to parent")
         self.btn_jump_parent.clicked.connect(self._jump_parent)
         prow.addWidget(self.btn_jump_parent)
-        self.btn_detach_self = QPushButton("Remove parent (detach)")
+        self.btn_detach_self = QPushButton("Remove parent")
         self.btn_detach_self.clicked.connect(self._detach_self)
         prow.addWidget(self.btn_detach_self)
         v.addLayout(prow)

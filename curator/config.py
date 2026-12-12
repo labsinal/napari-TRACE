@@ -80,14 +80,21 @@ PARENT_CANDIDATES = ["Parent_ID", "parent_id", "ParentID", "PARENT_ID", "mother_
 # ---------------------------------------------------------------------------
 OUTCOME_MITOSIS = "Mitosis"
 OUTCOME_EXIT = "Exit"               # left the field of view
-OUTCOME_DEATH = "Death/Senescence"
+OUTCOME_DEATH = "Death"
+OUTCOME_SENESCENCE = "Senescence"  # not an exit: the cell stays in the field
+# Tables flagged before 0.12 lumped both together. The value is kept as it is
+# (nothing can tell which it was): re-flag those cells to split them.
+OUTCOME_DEATH_OR_SENESCENCE = "Death/Senescence"
 OUTCOME_AMBIGUOUS = "Ambiguous"     # reviewed but none of the others fit
 OUTCOME_UNKNOWN = "Unknown"
 # "Empty-ish" outcome values: treated as "not curated yet". NOTE: "Ambiguous" is
 # intentionally NOT here -- it is a real, deliberate flag (counts as curated),
 # whereas "Unknown" remains the internal "needs review / not a real flag" marker.
 NON_FLAG_VALUES = ["", "nan", "None", OUTCOME_UNKNOWN]
-FINAL_OUTCOMES = (OUTCOME_MITOSIS, OUTCOME_EXIT, OUTCOME_DEATH, OUTCOME_AMBIGUOUS)
+FINAL_OUTCOMES = (OUTCOME_MITOSIS, OUTCOME_EXIT, OUTCOME_DEATH, OUTCOME_SENESCENCE,
+                  OUTCOME_AMBIGUOUS, OUTCOME_DEATH_OR_SENESCENCE)
+# Outcomes after which the cell is gone from the field (mass conservation).
+GONE_OUTCOMES = (OUTCOME_EXIT, OUTCOME_DEATH, OUTCOME_DEATH_OR_SENESCENCE)
 
 # Translation of foreign / legacy outcome labels onto the internal vocabulary.
 # Keys are compared case-insensitively. Used at load time so an old Portuguese
@@ -103,10 +110,11 @@ OUTCOME_TRANSLATIONS = {
     "divisao": OUTCOME_MITOSIS,
     "divisão": OUTCOME_MITOSIS,
     "morte": OUTCOME_DEATH,
-    "senescencia": OUTCOME_DEATH,
-    "senescência": OUTCOME_DEATH,
+    "senescencia": OUTCOME_SENESCENCE,
+    "senescência": OUTCOME_SENESCENCE,
+    "senescence": OUTCOME_SENESCENCE,
     "death": OUTCOME_DEATH,
-    "death/senescence": OUTCOME_DEATH,
+    "death/senescence": OUTCOME_DEATH_OR_SENESCENCE,
     "ambiguous": OUTCOME_AMBIGUOUS,
     "ambiguo": OUTCOME_AMBIGUOUS,
     "ambíguo": OUTCOME_AMBIGUOUS,
@@ -136,6 +144,7 @@ FILTER_MITOSIS = "Mitosis only"
 FILTER_EXIT = "Exit only"
 FILTER_DEATH = "Death only"
 FILTER_AMBIGUOUS = "Ambiguous only"
+FILTER_SENESCENCE = "Senescence only"
 
 LAYER_RAW = "raw_video"
 LAYER_MASK = "cell_mask"

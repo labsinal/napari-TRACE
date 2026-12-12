@@ -18,7 +18,8 @@ import pandas as pd
 from . import config
 from .config import (
     COL_TRACK, COL_FRAME, COL_X, COL_Y, COL_OUTCOME, COL_PARENT, COL_TREATMENT,
-    OUTCOME_MITOSIS, OUTCOME_EXIT, OUTCOME_DEATH, TREAT_CONTROL, Thresholds,
+    OUTCOME_MITOSIS, TREAT_CONTROL, Thresholds,
+    GONE_OUTCOMES,
 )
 
 # skimage is a hard dependency of the curator; import at top.
@@ -1106,7 +1107,8 @@ def check_mass_conservation(df, mask=None, thresholds=None, border_margin=0,
 
       +1  for each division whose daughter first appears at f+1
       -1  for each track whose last frame is f and is flagged Exit or
-          Death/Senescence (a legitimate field exit / death)
+          Death (a legitimate field exit / death; Senescence does not count,
+          the cell is still there; pre-0.12 Death/Senescence counts as before)
       +1  for each track that first appears at f+1 while touching the border
           (a legitimate new cell entering the field of view)
 
@@ -1166,7 +1168,7 @@ def check_mass_conservation(df, mask=None, thresholds=None, border_margin=0,
                 daughters_born.setdefault(f0, set()).add(int(tid))
 
     # Tracks ending in a field-exit / death, keyed by their last frame.
-    exit_like = {OUTCOME_EXIT, OUTCOME_DEATH}
+    exit_like = set(GONE_OUTCOMES)
     exits_at = {}   # frame f -> set of ids whose last frame is f and exit/death
     if COL_OUTCOME in d.columns:
         final_oc = {}
