@@ -33,6 +33,7 @@ validate that accepted batch with a random sample and an empirical error rate.
 - [Generated files](#generated-files)
 - [Recommended first-time workflow](#recommended-first-time-workflow)
 - [Known limitations](#known-limitations)
+- [Changes in 0.13.6](#changes-in-0136)
 
 ---
 
@@ -181,7 +182,7 @@ pip show napari-TRACE
 Every launch also prints one line naming the versions actually in use:
 
 ```text
-napari-TRACE 0.13.5 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
+napari-TRACE 0.13.6 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
 ```
 
 Keep that line with your results. Shape and texture features are computed
@@ -929,7 +930,8 @@ For both the full dataset and the **validated subset**, it writes:
   instantaneous speed) and, for every **measured** fluorescence channel, its
   per-compartment intensity/texture columns (see "Fluorescence channels &
   features" under Statistics tools). Also carries a per-track **`lifetime`**
-  column (`(last_frame − first_frame + 1) × frame interval`) written on a single
+  column (`(last_frame − first_frame + 1) × frame interval`, or the real elapsed
+  hours once the time axis is set) written on a single
   row — the cell's **middle-of-life** frame — with NaN on every other row, so a
   mean of the column gives one value per cell and survives trimming of the
   first/last frames in a later cleanup.
@@ -939,11 +941,29 @@ For both the full dataset and the **validated subset**, it writes:
   feature table.
 - `<base>_windows.csv` (+ `_validated`) — one row per (track, frame), with a
   **sliding window of N frames centred on that frame** (**N set by "Window for
-  accumulated export", default 7**; clamped at track edges, so `n_frames` is
-  smaller near the ends), accumulating the variation over the window:
-  displacement, delta path, persistence, area_cv, area_slope, path, net,
-  speed_mean, and the per-window mean and delta of every feature (including NII).
+  accumulated export", default 7**). The window is N *frames*, not N rows: a
+  track with a hole gets fewer rows in the windows that touch it, and
+  `n_frames` says how many (it is also smaller near the track ends). The window
+  accumulates the variation: displacement, delta path, persistence, area_cv,
+  area_slope (per time unit, like speed_mean), path, net, speed_mean, and the
+  per-window mean and delta of every feature (including NII). Neighbouring rows
+  share most of their frames, so they are **not independent observations**: do
+  not feed the rows of one cell to a test as if they were.
 - `<base>_summary.csv` (+ `_validated`) — the per-track statistics summary.
+
+**Time unit of the exports.** With the time axis set (frame times read from the
+file names), every time column of `features`, `windows` and `summary` is in
+**hours**: lifetime, speed, speed_mean, area_slope and the summary's
+mean_speed from the real acquisition times; the motility metrics (diffusion,
+persistence, turning angle, anomalous exponent) from the lag in frames times
+the modal frame interval, which equals real time unless frames are missing
+from the stack. Without the time axis, they are in the unit of **Frame
+interval** (minutes in the Statistics tab). The provenance file
+`<base>_measurement_provenance.json` records which one in `time_unit`, and the
+Statistics tab's **Export per-track summary (CSV)** follows the same rule as
+`<base>_summary.csv`; the on-screen plots stay in Frame-interval units. Up to
+0.13.5 the summary stayed in frame-interval units even with the time axis set,
+while `features` was in hours.
 
 A cell is **validated** when its whole lineage was marked reviewed (all of the
 family's cells are then included) or when it was individually confirmed in a
@@ -976,7 +996,8 @@ The **Statistics** tab. All figures open in separate matplotlib windows.
 - **Plot NMA** — a scatter of area (Y) against the
   Nuclear Irregularity Index (X) with **one point per (track, frame)**, so each
   nucleus contributes a point for every frame it lived; points are coloured by the
-  track's final outcome. This reproduces the area-versus-NII view of the NMA
+  track's final outcome. Only rows of the table are drawn (no orphan or
+  quarantined masks), and the two exclude boxes above apply. This reproduces the area-versus-NII view of the NMA
   method and is handy for spotting senescent (large, regular), apoptotic (small,
   regular) and irregular (high-NII) populations.
 - **Compare cell [A] vs dataset** — opens a **paginated** window with
@@ -1015,16 +1036,22 @@ Each button works on the per-track summary (one row per cell), except where note
   (net displacement / total path length; near 1 = straight) by treatment.
 - **Motility** — boxplots of diffusion coefficient (from an MSD fit at short lags,
   2D convention MSD = 4·D·t), persistence time (from velocity autocorrelation
-  decay), mean turning angle, and confinement ratio, by treatment.
+  decay), mean turning angle, and confinement ratio, by treatment. Every lag is
+  a real frame difference: a track with a hole (a dropped detection, or rows
+  removed by the exclude boxes) is no longer read as if its rows were
+  consecutive frames, and turning angles only use one-frame steps.
 - **Area** — boxplot of mean area by treatment plus a mean-area-over-time curve
-  with treatment bands. Area is measured from the mask.
+  with treatment bands. Area is measured from the mask, for the rows of the
+  table only (no orphan or quarantined masks), honouring the exclude boxes.
 - **Population growth curve** — unique cells per frame over time, with treatment
   bands. Works on the raw table.
 - **Outcome distribution** — bar chart of how many tracks ended in each outcome.
-- **Division events over time** — divisions per frame (by daughter birth frame),
-  with treatment bands.
-- **Mean squared displacement (MSD)** — ensemble MSD vs time lag; the slope
-  indicates diffusive, sub- or super-diffusive motion.
+- **Division events over time** — divisions per frame, one event per mother at
+  the birth frame of her daughters, with treatment bands. (Before 0.13.6 each
+  daughter was counted, so totals were doubled.)
+- **Mean squared displacement (MSD)** — ensemble MSD vs time lag (lags are real
+  frame differences); the slope indicates diffusive, sub- or super-diffusive
+  motion.
 - **Export per-track summary (CSV)** — one row per cell with every computed metric
   (lifetime, total distance, net displacement, speed, directionality, mean/max
   area, diffusion, persistence, turning angle, confinement, `anomalous_exponent`
@@ -1040,7 +1067,8 @@ cell-frame pairs) with one point per cell per frame overlaid, jittered inside th
 box and colored on a blue→red gradient by frame (blue = early, red = late), so any
 temporal drift shows as a color trend inside each box. Choose the quantity (Y)
 — area or any numeric column — and how to group the boxes (X): `final_outcome`,
-`treatment`, `is_mitotic` or `time` (time windows).
+`treatment`, `is_mitotic` or `time` (time windows). Area is read for the rows of
+the table only, honouring the exclude boxes.
 
 > Example: Y = area, X = final_outcome shows the area distribution of cells that
 > ended in Mitosis vs Exit vs Death, and whether area drifts over time (by color)
@@ -1064,7 +1092,14 @@ type is set by **Plot type**:
   (the distance odometer). Earlier builds ignored the quantity here and always
   drew the odometer — that is fixed.
 - **spider** — each cell's X/Y trajectory translated to start at the origin.
-- **window** — a centered rolling-window statistic.
+- **window** — a centered rolling-window statistic. The window is N *frames*
+  around each point, so it never stretches across a hole in the track;
+  `speed_mean` divides each step by the frames it really spans.
+
+The horizontal axis is the **frame** number (the treatment band is in frames
+too), whatever the Frame interval; up to 0.13.5 it was labelled "min" while
+showing frames. Smoothing is a centred moving average over the points that
+exist (it used to pad the line ends with zeros and bend them down).
 
 Auxiliary controls: window metric (`persistence`, `area_cv`, `area_slope`, `path`,
 `net`, `speed_mean`, and the NII-variation metrics `nii_mean`, `nii_cv`,
@@ -1348,3 +1383,51 @@ and round-trips with the file.
   prediction. This is intended (it prevents overshoot), but it means choosing
   "spline" does not guarantee a curved fill — the status message names the method
   actually used per fill.
+
+---
+
+## Changes in 0.13.6
+
+Corrections from a numerical audit (every one has a regression test in
+`test_auditoria.py`). Numbers produced with 0.13.5 or earlier are affected as
+described; the curated CSV and mask themselves are not.
+
+1. **Quarantined masks no longer freeze the save.** scikit-image's `regionprops`
+   allocates by the largest label *value*, so one quarantine ID (≥ 1e9) cost
+   about 8 GB and minutes per frame in every shape measurement — including the
+   export of the same "Quarantine and save clean". Labels ≥ 1e9 are now skipped
+   by every whole-mask shape measurement (`analysis.tracked_plane`).
+2. **Division count.** "Division events over time" and its printed total counted
+   each daughter, doubling every division. It now counts one event per mother.
+3. **Motility with holes in a track.** Diffusion coefficient, anomalous exponent,
+   persistence time, turning angle, the ensemble MSD, the trajectory windows and
+   the `windows` export used the row offset as the time lag. A track with a
+   dropped detection — or rows removed by "Exclude border-touching points" /
+   "Exclude interpolated frames" — was read as if its rows were consecutive
+   frames (a straight 1 px/frame track with a 15-frame hole gave α = 1.42 instead
+   of 2). Lags and windows are now real frame differences. Tracks without holes
+   give exactly the old numbers.
+4. **One time unit per export.** With the time axis set, `summary.csv` is now in
+   hours like `features.csv` (it stayed in frame-interval units: a factor of 60
+   with minutes). `time_unit` is recorded in the provenance file.
+5. **Trajectory plots.** The time axis said "min" while showing frames; it now
+   says frame. Smoothing no longer bends both line ends down.
+6. **Mask-based plots use the table.** The mean-area-over-time curve, the NMA
+   scatter and the area gradient read every label of the mask (orphans,
+   quarantined cells) and ignored the exclude boxes. They now use the table's
+   rows only.
+7. **Mask relabel on load** (`mask pixel ≠ track_id` repair) could merge an
+   untracked blob into a track whose ID equalled the blob's label; the blob now
+   gets a fresh ID.
+8. **One phase per cell.** "Compare cell [A]" put a cell that crossed control →
+   treated in its first phase, the summary plots in its most frequent one. Both
+   use the most frequent phase now.
+9. `measure_intensity` defaults to the `far_from_cells` background, as
+   documented (every caller in the tool already passed it explicitly).
+10. `windows` export: `area_slope` is per time unit (it was per frame); the
+    documentation now says the windows overlap.
+11. `track_plots` follows the same outcome colours and rules as the Statistics
+    tab, and its speed respects holes in the track.
+12. "Outcome distribution" colours each bar by its outcome, not by its rank.
+13. The mitosis-lifetime check reads a track's outcome by the same rule as the
+    rest of the tool (first non-empty flag), not from the last row only.

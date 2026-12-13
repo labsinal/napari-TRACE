@@ -30,7 +30,7 @@ from matplotlib.lines import Line2D
 
 from . import analysis
 from .config import (
-    COL_TRACK, COL_FRAME, COL_X, COL_Y, COL_OUTCOME, COL_AREA, COL_PARENT,
+    COL_TRACK, COL_FRAME, COL_X, COL_Y, COL_AREA,
     OUTCOME_MITOSIS, OUTCOME_EXIT, OUTCOME_DEATH, OUTCOME_AMBIGUOUS,
     OUTCOME_SENESCENCE, OUTCOME_DEATH_OR_SENESCENCE,
     TREAT_TREATED, TREAT_WASHOUT,
@@ -39,8 +39,8 @@ from .config import (
 # Outcome -> line colour. Green = Mitosis, blue = Exit, to match the rest of
 # reference figures, with distinct colours for the other final outcomes.
 OUTCOME_COLORS = {
-    OUTCOME_MITOSIS: "#55C57A",   # green  (Mitosis)
-    OUTCOME_EXIT:    "#4C9BE8",   # blue   (Exit / left the field)
+    OUTCOME_MITOSIS: "#5BC85B",   # green  (Mitosis) -- same hex as stats.TRAJ_OUTCOME_COLORS
+    OUTCOME_EXIT:    "#5B9BD5",   # blue   (Exit / left the field)
     OUTCOME_DEATH:   "#C44E52",   # red
     OUTCOME_SENESCENCE: "#8172B2",  # purple
     OUTCOME_DEATH_OR_SENESCENCE: "#937860",  # brown (pre-0.12, not split)
@@ -54,27 +54,12 @@ DEFAULT_LINE_COLOR = "#9E9E9E"
 # Helpers
 # ---------------------------------------------------------------------------
 def _final_outcome_per_track(df):
-    """Return {track_id: outcome_label} using the first non-empty outcome.
-
-    A track is also treated as Mitosis if it is some cell's parent, matching
-    ``analysis.compute_track_summary``.
-    """
-    out = {}
-    parents = set()
-    if COL_PARENT in df.columns:
-        parents = set(df.loc[df[COL_PARENT] > 0, COL_PARENT]
-                      .dropna().astype(int).unique())
-    has_outcome = COL_OUTCOME in df.columns
-    for tid, g in df.groupby(COL_TRACK):
-        label = "none"
-        if has_outcome:
-            vals = [v for v in g[COL_OUTCOME].astype(str).unique()
-                    if v not in ("", "nan", "None")]
-            if vals:
-                label = vals[0]
-        if label == "none" and int(tid) in parents:
-            label = OUTCOME_MITOSIS
-        out[int(tid)] = label
+    """Return {track_id: outcome_label}: the rule of stats.py, so a cell has the
+    same colour in every plot (first non-empty flag; no flag -> "none", even for
+    a mother -- this module used to paint unflagged mothers as Mitosis)."""
+    from . import stats
+    out = {int(t): "none" for t in df[COL_TRACK].dropna().unique()}
+    out.update(stats._final_outcome_per_track(df))
     return out
 
 
@@ -127,7 +112,7 @@ def annotate_morphology(df, mask):
     frame_vals = out[COL_FRAME].to_numpy()
     track_vals = out[COL_TRACK].to_numpy()
     for f in range(mask.shape[0]):
-        plane = mask[f]
+        plane = analysis.tracked_plane(mask[f])
         if not plane.any():
             continue
         t = regionprops_table(plane, properties=("label", "area", "perimeter"))
@@ -155,7 +140,9 @@ def annotate_morphology(df, mask):
 def _speed_series(g, pixel_size, frame_interval):
     xs = g[COL_X].to_numpy(float) * pixel_size
     ys = g[COL_Y].to_numpy(float) * pixel_size
-    d = np.sqrt(np.diff(xs) ** 2 + np.diff(ys) ** 2) / frame_interval
+    # divided by the frames each step really spans (holes in the track)
+    dt = np.diff(g[COL_FRAME].to_numpy(float)) * frame_interval
+    d = np.sqrt(np.diff(xs) ** 2 + np.diff(ys) ** 2) / dt
     return np.concatenate([[np.nan], d])
 
 
@@ -404,7 +391,11 @@ def windowed_metric(df, metric, window=11, mask=None, value_col=None,
         vals = g[value_col].to_numpy(float) if needs_value else np.full(len(g), np.nan)
         centres, out_vals = [], []
         for c in range(half, len(g) - half):
-            sl = slice(c - half, c + half + 1)
+            # rows within ``half`` FRAMES of the centre (not rows): a window
+            # never stretches across a hole in the track
+            sl = np.flatnonzero(np.abs(frames - frames[c]) <= half)
+            if sl.size < 2:
+                continue
             r = fn(frames[sl], xs[sl], ys[sl], vals[sl], frame_interval)
             centres.append(frames[c])
             out_vals.append(r)

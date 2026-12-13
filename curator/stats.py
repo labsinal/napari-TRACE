@@ -205,6 +205,23 @@ def _group_for_cellframe(df, group_by):
     return lookup
 
 
+def _table_areas(df, mask, px_area=1.0):
+    """(frame, track_id, area) for the TABLE rows only, read from the mask.
+
+    Mask-wide reads also counted blobs with no row (orphans, quarantined
+    cells) and ignored the border / interpolated filters applied to ``df``:
+    one 25 px cell plus two stray blobs read as a mean of 53.7 (audit
+    2026-12-12). Every mask-based plot goes through here instead.
+    """
+    d = df.dropna(subset=[COL_TRACK, COL_FRAME])
+    d = d[d[COL_TRACK] > 0][[COL_TRACK, COL_FRAME]].copy()
+    d[COL_TRACK] = d[COL_TRACK].astype(int)
+    d[COL_FRAME] = d[COL_FRAME].astype(int)
+    d = analysis.annotate_area(d.drop_duplicates(), mask).dropna(subset=[config.COL_AREA])
+    d["area"] = d[config.COL_AREA] * px_area
+    return d
+
+
 def gradient_over_time(df, mask, value="area", pixel_size=1.0, frame_interval=1.0,
                        cmap_name="coolwarm", group_by="final_outcome", n_time_bins=8):
     """Boxplot per group with a blue->red temporal-gradient point overlay.
@@ -236,15 +253,13 @@ def gradient_over_time(df, mask, value="area", pixel_size=1.0, frame_interval=1.
     if value == "area":
         if mask is None:
             raise ValueError("The area gradient needs a mask.")
-        px_area = pixel_size ** 2
-        for f in range(mask.shape[0]):
-            for idv, ar in analysis.areas_for_frame(mask[f], px_area).items():
-                frames_all.append(f)
-                vals_all.append(ar)
-                tracks_all.append(idv)
-                if not is_time:
-                    groups_all.append(group_lookup.get((int(f), int(idv)),
-                                                        "No outcome"))
+        ta = _table_areas(df, mask, pixel_size ** 2)
+        frames_all = ta[COL_FRAME].tolist()
+        vals_all = ta["area"].tolist()
+        tracks_all = ta[COL_TRACK].tolist()
+        if not is_time:
+            groups_all = [group_lookup.get((int(f), int(t)), "No outcome")
+                          for f, t in zip(frames_all, tracks_all)]
         ylabel = f"Area ({'µm²' if pixel_size != 1.0 else 'px²'})"
     else:
         if value not in df.columns:
@@ -504,33 +519,43 @@ def _label_line_end(ax, x, y, text, color):
                 fontweight="bold", va="center", clip_on=True)
 
 
-def _rolling(values, win, stat):
+def _rolling(values, win, stat, frames=None):
     """Centered rolling statistic over a 1-D array; returns (centers_idx, vals).
 
     stat is one of: 'persistence', 'cv', 'slope', 'path', 'net', 'mean'.
     For directional stats ('persistence','path','net') the input is an (n,2)
     array of x/y positions; otherwise a 1-D scalar series. Windows shorter than
     3 points are skipped.
+
+    ``frames`` (the rows' frame numbers) makes the window ``win`` FRAMES wide
+    around each row instead of ``win`` rows: a track with a hole (dropped
+    detection, or rows removed by the border/interpolated filters) no longer
+    gets windows that silently span many more frames. Without it, rows are
+    assumed consecutive. Scalar stats ignore NaN; 'slope' is per frame.
     """
     n = len(values)
     if n < 3 or win < 3:
         return np.array([]), np.array([])
     half = win // 2
+    f = np.arange(n, dtype=float) if frames is None else np.asarray(frames, float)
     centers, out = [], []
     for c in range(n):
-        lo = max(0, c - half)
-        hi = min(n, c + half + 1)
-        seg = values[lo:hi]
+        sel = np.abs(f - f[c]) <= half
+        seg, fs = values[sel], f[sel]
         if len(seg) < 3:
             continue
-        if stat == "cv":
-            m = np.mean(seg)
-            out.append(float(np.std(seg) / m) if m else np.nan)
-        elif stat == "slope":
-            t = np.arange(len(seg), dtype=float)
-            out.append(float(np.polyfit(t, seg, 1)[0]))
-        elif stat == "mean":
-            out.append(float(np.mean(seg)))
+        if stat in ("cv", "slope", "mean"):
+            ok = np.isfinite(seg)
+            seg, fs = seg[ok], fs[ok]
+            if seg.size < 2:
+                out.append(np.nan)
+            elif stat == "cv":
+                m = np.mean(seg)
+                out.append(float(np.std(seg) / m) if m else np.nan)
+            elif stat == "slope":
+                out.append(float(np.polyfit(fs, seg, 1)[0]) if np.ptp(fs) > 0 else np.nan)
+            else:
+                out.append(float(np.mean(seg)))
         else:
             # Directional: seg is (m,2) positions.
             d = np.diff(seg, axis=0)
@@ -673,11 +698,14 @@ def trajectories(df, mask=None, mode="timeseries", y_col=None,
             xvals = frames
         elif is_window:
             if needs_xy:
-                centers, yvals = _rolling(np.stack([xs, ys], axis=1), window, win_stat)
+                centers, yvals = _rolling(np.stack([xs, ys], axis=1), window, win_stat,
+                                         frames=frames)
             else:
                 if y_col == "speed_mean":
-                    series = np.sqrt(np.diff(xs, prepend=xs[0]) ** 2 +
-                                     np.diff(ys, prepend=ys[0]) ** 2) / frame_interval
+                    # divided by the frames each step really spans; the first
+                    # row has no step (NaN, not a fake 0 speed)
+                    series = np.concatenate([[np.nan], np.sqrt(np.diff(xs) ** 2 + np.diff(ys) ** 2)
+                                             / (np.diff(frames) * frame_interval)])
                 elif y_col in _NII_WINDOW_MODES:
                     if "nii" not in g.columns:
                         raise ValueError("NII window needs a mask.")
@@ -687,7 +715,7 @@ def trajectories(df, mask=None, mode="timeseries", y_col=None,
                         series = g["area_px"].to_numpy(dtype=float)
                     else:
                         raise ValueError("Area window needs an area column / mask.")
-                centers, yvals = _rolling(series, window, win_stat)
+                centers, yvals = _rolling(series, window, win_stat, frames=frames)
             if len(centers) == 0:
                 continue
             xvals = frames[centers]
@@ -696,8 +724,11 @@ def trajectories(df, mask=None, mode="timeseries", y_col=None,
                 raise ValueError(f"Column '{y_col}' not available for plotting.")
             yvals = g[y_col].to_numpy(dtype=float)
             if smooth and smooth > 1 and len(yvals) >= smooth:
-                kern = np.ones(smooth) / smooth
-                yvals = np.convolve(yvals, kern, mode="same")
+                # centred mean over the points that exist: np.convolve(mode=
+                # "same") padded the edges with zeros and bent every line down
+                # at both ends (100 -> 60, 80 with smooth=5)
+                yvals = (pd.Series(yvals).rolling(smooth, center=True, min_periods=1)
+                         .mean().to_numpy())
             xvals = frames
 
         ax.plot(xvals, yvals, color=color, alpha=0.6, linewidth=1.0, gid=f"track {int(tid)}")
@@ -734,7 +765,9 @@ def trajectories(df, mask=None, mode="timeseries", y_col=None,
         ax.set_title(title or "Spider plot (all tracks)", fontweight="bold")
         ax.set_aspect("equal", adjustable="datalim")
     else:
-        tu = "frame" if frame_interval == 1.0 else "min"
+        # x is the frame number (the TMZ band is in frames too), whatever the
+        # frame interval: the label said "min" while plotting frames
+        tu = "frame"
         if is_window:
             ax.set_xlabel(f"Window centre ({tu})")
             ax.set_ylabel(ylabel or win_ylabel)
@@ -824,12 +857,14 @@ def _compare_groups(summary, df):
         "Mitotic": mito_mask,
         "Non-mitotic": ~mito_mask,
     }
-    if COL_TREATMENT in df.columns:
-        treat_map = (df.dropna(subset=[COL_TRACK])
-                     .groupby(df[COL_TRACK].astype(int))[COL_TREATMENT].first().to_dict())
+    if COL_TREATMENT in summary.columns:
+        # the summary's phase (most frequent along the track), so a cell is in
+        # the same phase here as in every summary plot; .first() put a
+        # control->treated cell in Control here and Treated there
+        phase = summary[COL_TREATMENT].astype(str).to_numpy()
         for name, val in (("Control", TREAT_CONTROL), ("Treated", TREAT_TREATED),
                           ("Washout", TREAT_WASHOUT)):
-            mask = tid.map(lambda t: treat_map.get(int(t)) == val).to_numpy()
+            mask = phase == val
             if mask.any():
                 groups[name] = mask
     return groups
@@ -940,6 +975,10 @@ def nma_scatter(df, mask, pixel_size=1.0, treatment_config=None,
     nm = analysis.nuclear_morphometry(mask)
     if nm is None or nm.empty:
         raise ValueError("Nuclear morphometry (NII) needs a mask.")
+    # only the table's (track, frame) rows: no orphan / quarantined blobs, and
+    # the border / interpolated filters applied to df hold here too
+    keys = df.dropna(subset=[COL_TRACK, COL_FRAME])[[COL_TRACK, COL_FRAME]].astype(int)
+    nm = nm.merge(keys.drop_duplicates(), on=[COL_TRACK, COL_FRAME], how="inner")
     nm = nm.dropna(subset=["nii", "area_px"])
     if nm.empty:
         raise ValueError("No nuclei with finite NII / area to plot.")
@@ -1046,8 +1085,9 @@ def motility_figure(summary, pixel_size, frame_interval):
 def outcomes_figure(summary):
     counts = summary["final_outcome"].value_counts()
     fig, ax = plt.subplots(figsize=(8, 5))
-    colors = ["#4C72B0", "#DD8452", "#55A868", "#C44E52", "#8172B3", "#937860"]
-    ax.bar(counts.index, counts.values, color=colors[:len(counts)])
+    # colour by outcome (same palette as every other plot), not by rank
+    colors = [TRAJ_OUTCOME_COLORS.get(str(o), _TRAJ_DEFAULT_COLOR) for o in counts.index]
+    ax.bar(counts.index, counts.values, color=colors)
     ax.set_title("Track outcome distribution", fontweight="bold")
     ax.set_ylabel("Number of tracks")
     for i, v in enumerate(counts.values):
@@ -1071,11 +1111,19 @@ def growth_figure(df, treatment_config, max_frame):
 
 
 def division_figure(df, treatment_config, max_frame):
+    """Divisions per frame, one event per MOTHER (not per daughter).
+
+    A division yields two daughters, each carrying parent_id on its first row,
+    so counting daughters reported every division twice. The event frame is the
+    first frame of the mother's earliest daughter.
+    """
     links = df[df[COL_PARENT] > 0]
     if links.empty:
         return None
-    birth = links.groupby(COL_TRACK)[COL_FRAME].min()
-    events = birth.value_counts().sort_index()
+    birth = links.groupby(COL_TRACK)[COL_FRAME].min()          # per daughter
+    mother = links.groupby(COL_TRACK)[COL_PARENT].first().astype(int)
+    division = birth.groupby(mother).min()                     # per mother
+    events = division.value_counts().sort_index()
     fig, ax = plt.subplots(figsize=(10, 5))
     ax.bar(events.index, events.values, color="#C44E52", width=0.9)
     ax.set_title("Division events over time", fontweight="bold")
@@ -1095,13 +1143,13 @@ def msd_figure(df, pixel_size, frame_interval, max_lag=20):
     ps = pixel_size
     lag_values = {lag: [] for lag in range(1, max_lag + 1)}
     for _, g in valid.groupby(COL_TRACK):
-        xs = g[COL_X].to_numpy(dtype=float) * ps
-        ys = g[COL_Y].to_numpy(dtype=float) * ps
-        n = len(xs)
-        for lag in range(1, min(max_lag, n - 1) + 1):
-            dx = xs[lag:] - xs[:-lag]
-            dy = ys[lag:] - ys[:-lag]
-            lag_values[lag].append(np.mean(dx ** 2 + dy ** 2))
+        g = g.drop_duplicates(COL_FRAME)
+        # lags in real frames, not rows (see analysis.frame_lag_pairs)
+        lags, msd = analysis.msd_by_lag(g[COL_FRAME].to_numpy(dtype=float),
+                                        g[COL_X].to_numpy(dtype=float) * ps,
+                                        g[COL_Y].to_numpy(dtype=float) * ps, max_lag)
+        for lag, v in zip(lags.astype(int), msd):
+            lag_values[int(lag)].append(v)
     lags = [lag for lag in lag_values if lag_values[lag]]
     if not lags:
         return None
@@ -1121,13 +1169,8 @@ def area_figure(summary, df, mask, pixel_size, treatment_config, max_frame):
     lu = length_unit(pixel_size)
     area_groups = {t: summary.loc[summary[COL_TREATMENT] == t, "mean_area"]
                    for t in sorted(summary[COL_TREATMENT].unique())}
-    px_area = pixel_size ** 2
-    frames, mean_areas = [], []
-    for f in range(mask.shape[0]):
-        sizes = list(analysis.areas_for_frame(mask[f], px_area).values())
-        if sizes:
-            frames.append(f)
-            mean_areas.append(np.mean(sizes))
+    per_frame = _table_areas(df, mask, pixel_size ** 2).groupby(COL_FRAME)["area"].mean()
+    frames, mean_areas = per_frame.index.tolist(), per_frame.tolist()
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
     box_with_points(axes[0], area_groups, "Mean area by phase", f"Area ({lu}^2)")
     axes[1].plot(frames, mean_areas, color="#4C72B0", linewidth=2)
