@@ -12,6 +12,7 @@ These import Qt and so are only loaded inside the napari environment.
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 
 from qtpy.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QListWidget, QListWidgetItem,
@@ -570,8 +571,13 @@ class CellTimelineDialog(QDialog):
         self.slider.blockSignals(True)
         self.slider.setRange(0, max(len(df) - 1, 0))
         self.slider.blockSignals(False)
+        # pandas' own test, not np.issubdtype: pandas 3 stores text as
+        # StringDtype (and Int64/Float64 are pandas dtypes), which numpy cannot
+        # read -- "Cell [A] over time" crashed on any text column. Bools stay
+        # out, as before.
         numeric = [c for c in df.columns if c not in (COL_TRACK, COL_FRAME)
-                   and np.issubdtype(df[c].dtype, np.number) and df[c].notna().any()]
+                   and pd.api.types.is_numeric_dtype(df[c])
+                   and not pd.api.types.is_bool_dtype(df[c]) and df[c].notna().any()]
         keep = self.col.currentText()
         self.col.blockSignals(True)
         self.col.clear()
@@ -629,9 +635,10 @@ class CellTimelineDialog(QDialog):
         ax.clear()
         self._vline = None
         if df is not None and c and c in df:
-            x, y = df[COL_FRAME].to_numpy(), df[c].to_numpy(dtype=float)
+            # na_value: pandas' nullable columns (Int64...) carry pd.NA, not NaN
+            x, y = df[COL_FRAME].to_numpy(), df[c].to_numpy(dtype=float, na_value=np.nan)
             ax.plot(x, y, "-", color="#4C72B0", lw=1.5)
-            gap = (df["interpolated"].astype(bool).to_numpy() if "interpolated" in df
+            gap = (df["interpolated"].fillna(False).astype(bool).to_numpy() if "interpolated" in df
                    else np.zeros(len(df), bool))
             ax.plot(x[~gap], y[~gap], "o", color="#4C72B0", ms=4)
             ax.plot(x[gap], y[gap], "o", mfc="white", mec="#4C72B0", ms=4,
