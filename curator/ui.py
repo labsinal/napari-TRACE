@@ -2485,7 +2485,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         s = get_summary()
         if s.empty or s["mean_area"].isna().all():
             return show_error("No area data available from the mask.")
-        stats.show(stats.area_figure(s, state.df, state.mask, pixel_size_input.value,
+        stats.show(stats.area_figure(s, stats_df(), state.mask, pixel_size_input.value,
                                      treatment_config, max_frame))
 
     @btn_stats_growth.clicked.connect
@@ -2522,7 +2522,11 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
 
     @btn_stats_export.clicked.connect
     def _s_export():
-        s = get_summary()
+        # same time unit as <base>_summary.csv of SAVE ALL (hours once the time
+        # axis is set); the on-screen plots keep frame-interval units
+        s = analysis.compute_track_summary(
+            stats_df(), state.mask, pixel_size=pixel_size_input.value,
+            frame_interval=frame_interval_input.value, time_table=time_axis["table"])
         if s.empty:
             return show_error("No valid tracks to export.")
         path, _ = QFileDialog.getSaveFileName(

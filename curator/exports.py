@@ -13,9 +13,11 @@ and for the validated subset:
                              roundness, NII) and per-step migration (step
                              displacement, cumulative path, net-from-start,
                              instantaneous speed);
-  * windows table         -- one row per (track, non-overlapping window of
-                             ``window`` frames) with the variation accumulated
-                             over the window: displacement, delta path,
+  * windows table         -- one row per (track, frame): a SLIDING window of
+                             ``window`` frames centred on that frame, so
+                             neighbouring rows share most of their frames (not
+                             independent observations), with the variation
+                             accumulated over the window: displacement, delta path,
                              persistence, area_cv, area_slope, path, net,
                              speed_mean, and the per-window mean and delta of
                              every feature (including NII);
@@ -307,10 +309,11 @@ def windows_table(df, mask, window=7, pixel_size=1.0, frame_interval=1.0,
         ys = g[COL_Y].to_numpy(float) * pixel_size
         n = len(g)
         for c in range(n):
-            lo, hi = max(0, c - half), min(n, c + half + 1)
-            if hi - lo < 2:
+            # window = rows within ``half`` FRAMES of the centre, not ``half``
+            # rows: across a hole in the track a row window spans more frames
+            sl = np.flatnonzero(np.abs(frames - frames[c]) <= half)
+            if sl.size < 2:
                 continue
-            sl = slice(lo, hi)
             fr = frames[sl]
             wx, wy = xs[sl], ys[sl]
             step = np.sqrt(np.diff(wx) ** 2 + np.diff(wy) ** 2)
@@ -327,7 +330,7 @@ def windows_table(df, mask, window=7, pixel_size=1.0, frame_interval=1.0,
                 COL_TRACK: int(tid),
                 "frame_center": int(frames[c]),
                 "frame_start": int(fr[0]), "frame_end": int(fr[-1]),
-                "n_frames": int(hi - lo),
+                "n_frames": int(sl.size),
                 "displacement": net, "delta_path": path,
                 "persistence": (net / path) if path > 0 else np.nan,
                 "path": path, "net": net,
@@ -337,9 +340,13 @@ def windows_table(df, mask, window=7, pixel_size=1.0, frame_interval=1.0,
             af = area[np.isfinite(area)] if area.size else area
             m = af.mean() if af.size else np.nan
             rec["area_cv"] = (af.std() / m) if (af.size and m not in (0, np.nan)) else np.nan
-            if area.size and np.isfinite(area).sum() >= 2 and np.ptp(fr) > 0:
-                ok = np.isfinite(area)
-                rec["area_slope"] = float(np.polyfit(fr[ok], area[ok], 1)[0])
+            # per time unit, like speed_mean (hours with a time table, else
+            # frame_interval units); it used to be per frame whatever the unit
+            tw = (np.array([t_of.get(int(x), np.nan) for x in fr]) if t_of is not None
+                  else fr * frame_interval)
+            ok = np.isfinite(area) & np.isfinite(tw) if area.size else np.zeros(0, bool)
+            if ok.sum() >= 2 and np.ptp(tw[ok]) > 0:
+                rec["area_slope"] = float(np.polyfit(tw[ok], area[ok], 1)[0])
             else:
                 rec["area_slope"] = np.nan
             for col in feats:
@@ -394,7 +401,8 @@ def write_all(work_dir, df, mask, reviewed_roots, validated_cells, base_name,
                                             if cache else None))
     windows = windows_table(df, mask, window, pixel_size, frame_interval,
                             time_table=time_table)
-    summary = analysis.compute_track_summary(df, mask, pixel_size, frame_interval)
+    summary = analysis.compute_track_summary(df, mask, pixel_size, frame_interval,
+                                             time_table=time_table)
     validated_main = subset_tracks(df, valid_ids)
 
     def p(name):
@@ -424,6 +432,11 @@ def write_all(work_dir, df, mask, reviewed_roots, validated_cells, base_name,
 
     if provenance:
         import json
+        provenance = dict(provenance)
+        # Unit of every time column (lifetime, speed, motility) in features,
+        # windows and summary: real hours when a time table was given.
+        provenance["time_unit"] = ("h" if time_table is not None and not time_table.empty
+                                   else "same unit as frame_interval")
         # The quantisation range is decided inside haralick_features, not by the
         # caller, so it can only be recorded after the table exists.
         if features is not None and features.attrs.get("texture"):

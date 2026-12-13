@@ -211,7 +211,7 @@ def _ratio(num, den):
 def measure_intensity(channel_stack, mask, channel_name="ch",
                       dilation=RING_DILATION_DEFAULT, gap=RING_GAP_DEFAULT,
                       subtract_background=True, background_roi=None,
-                      background_mode="non_cell_median", use_ellipse=False,
+                      background_mode="far_from_cells", use_ellipse=False,
                       neighbor_gap=NEIGHBOR_GAP_DEFAULT,
                       background_dilate=BACKGROUND_DILATE_DEFAULT,
                       on_warning=None, cell_mask=None, cell_links=None):

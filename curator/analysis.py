@@ -50,6 +50,23 @@ def centroids_for_frame(mask_plane: np.ndarray) -> dict[int, tuple[float, float]
             for u, c, sx, sy in zip(uniq, counts, sum_x, sum_y)}
 
 
+def tracked_plane(mask_plane: np.ndarray) -> np.ndarray:
+    """The plane with every reserved label (>= NORMAL_ID_MAX) set to 0.
+
+    TRAP: scikit-image's regionprops / regionprops_table (via ndi.find_objects)
+    allocate by the LARGEST label value, not by the number of objects -- measured
+    8 MB and 0.4 s per million of label value, so one quarantine ID (>= 1e9)
+    costs ~8 GB and ~400 s per frame. "Quarantine and save clean" writes such IDs
+    into the saved mask, so every whole-plane regionprops call must go through
+    here. Reserved labels are not cells of the table anyway. Returns the input
+    unchanged (no copy) when it holds no reserved label.
+    """
+    plane = np.asarray(mask_plane)
+    if plane.size and plane.max() >= config.NORMAL_ID_MAX:
+        return np.where(plane < config.NORMAL_ID_MAX, plane, 0)
+    return plane
+
+
 def centroid_of_label(mask_plane: np.ndarray, label_id: int):
     """Centroid (x, y) of a single label in a plane, or None if absent."""
     coords = np.where(mask_plane == label_id)
@@ -111,7 +128,10 @@ def relabel_mask_to_track_ids(df, mask):
     that row's track_id. Remapping goes through a transient offset so a relabelled
     value can never collide with an as-yet-unprocessed original label. Blobs with
     no table row in a frame keep their original label (they are untracked objects;
-    Rescue orphans / the duplicate check handle them). Operates on a copy.
+    Rescue orphans / the duplicate check handle them) -- unless that label is a
+    track_id assigned in the same frame: then the blob gets a fresh unused ID
+    above every track and label, or it would be merged into that track (audit
+    2026-12-12). Operates on a copy. ``n_relabeled`` counts only table blobs.
     """
     if df is None or df.empty or mask is None:
         return mask, 0
@@ -122,6 +142,10 @@ def relabel_mask_to_track_ids(df, mask):
     h, w = mask.shape[-2:]
     off = config.RESEQ_OFFSET
     n = 0
+    # Fresh IDs for blobs with no row whose label would collide with a track_id
+    # assigned in the same frame (they used to be merged into that track).
+    normal = mask[(mask > 0) & (mask < config.NORMAL_ID_MAX)]
+    cursor = int(max(int(d[COL_TRACK].max()), int(normal.max()) if normal.size else 0)) + 1
     for f, g in d.groupby(d[COL_FRAME].astype(int)):
         if f < 0 or f >= mask.shape[0]:
             continue
@@ -138,11 +162,16 @@ def relabel_mask_to_track_ids(df, mask):
         if not mapping:
             continue
         out = new[f]
+        n += len(mapping)                      # table blobs only
+        targets = set(mapping.values())
+        for lbl in np.unique(plane).tolist():
+            if lbl > 0 and lbl not in mapping and lbl in targets:
+                mapping[lbl] = cursor          # stray blob: moved, not merged
+                cursor += 1
         for old, newid in mapping.items():
             out[plane == old] = newid + off
         shifted = out >= off
         out[shifted] -= off
-        n += len(mapping)
     return new, n
 
 
@@ -218,8 +247,11 @@ def detect_anomalies(df: pd.DataFrame, thresholds: Thresholds,
             if not has_final:
                 rep.no_outcome.append(
                     f"Cell {int(tid)} has no final outcome [first frame {int(frames[0])}]")
-            last_outcome = str(g[COL_OUTCOME].iloc[-1]) if COL_OUTCOME in g else ""
-            if last_outcome == OUTCOME_MITOSIS:
+            # final outcome = first non-empty flag, the rule of every plot and
+            # export (the last row alone missed a flag set on an earlier row)
+            flags = ([o for o in g[COL_OUTCOME].astype(str) if o not in ("", "nan", "None")]
+                     if COL_OUTCOME in g else [])
+            if flags and flags[0] == OUTCOME_MITOSIS:
                 cycles.append({"id": int(tid), "life": float(frames[-1] - frames[0])})
 
     if include_outcome_checks and len(cycles) >= 4:
@@ -270,7 +302,7 @@ def detect_morphology_errors(mask: np.ndarray, thresholds: Thresholds) -> pd.Dat
                                      "eccentricity", "reason"])
     props = ("label", "area", "solidity", "eccentricity")
     for f in range(mask.shape[0]):
-        plane = mask[f]
+        plane = tracked_plane(mask[f])
         if not plane.any():
             continue
         table = regionprops_table(plane, properties=props)
@@ -433,8 +465,23 @@ def detect_identity_swaps(df: pd.DataFrame, thresholds: Thresholds) -> pd.DataFr
 # ---------------------------------------------------------------------------
 # Per-track summary (used by the statistics panel)
 # ---------------------------------------------------------------------------
-def compute_track_summary(df, mask, pixel_size=1.0, frame_interval=1.0):
-    """One row per track: lifetime, motility, area and outcome metrics."""
+def compute_track_summary(df, mask, pixel_size=1.0, frame_interval=1.0,
+                          time_table=None):
+    """One row per track: lifetime, motility, area and outcome metrics.
+
+    Time is in ``frame_interval`` units, unless a ``time_table`` (see
+    :mod:`curator.timeaxis`) is given: then lifetime, mean_speed and the
+    motility metrics are in HOURS from the real acquisition times, the same
+    convention as exports.features_table. The export passes the table, so
+    summary.csv and features.csv agree (before 0.13.6 the summary stayed in
+    frame_interval units while features was in hours: a factor of 60 with
+    minutes).
+    """
+    t_of, modal_h = None, None
+    if time_table is not None and not time_table.empty:
+        t_of = dict(zip(time_table["frame"].astype(int),
+                        time_table["tempo_h"].astype(float)))
+        modal_h = float(time_table.attrs.get("modal_interval_h", np.nan))
     valid = df.dropna(subset=[COL_TRACK, COL_FRAME, COL_X, COL_Y]).copy()
     if valid.empty:
         return pd.DataFrame()
@@ -461,20 +508,26 @@ def compute_track_summary(df, mask, pixel_size=1.0, frame_interval=1.0):
         xs = g[COL_X].to_numpy(dtype=float) * pixel_size
         ys = g[COL_Y].to_numpy(dtype=float) * pixel_size
         first, last, n = frames.min(), frames.max(), len(frames)
-        lifetime = (last - first + 1) * frame_interval
+        if t_of is not None:
+            span = t_of.get(int(last), np.nan) - t_of.get(int(first), np.nan)
+            lifetime = span + (modal_h if np.isfinite(modal_h) else 0.0)
+            step_time = modal_h
+        else:
+            span = (last - first) * frame_interval
+            lifetime = (last - first + 1) * frame_interval
+            step_time = frame_interval
 
         if n > 1:
             steps = np.sqrt(np.diff(xs) ** 2 + np.diff(ys) ** 2)
             total = float(steps.sum())
             net = float(np.sqrt((xs[-1] - xs[0]) ** 2 + (ys[-1] - ys[0]) ** 2))
-            span = (last - first) * frame_interval
             mean_speed = total / span if span > 0 else 0.0
             directionality = net / total if total > 0 else 0.0
         else:
             total = net = mean_speed = directionality = 0.0
 
         # Richer motility metrics (diffusion, persistence, turning angles).
-        motil = motility_metrics(frames, xs, ys, frame_interval)
+        motil = motility_metrics(frames, xs, ys, step_time)
 
         treat_mode = g[COL_TREATMENT].mode() if COL_TREATMENT in g else pd.Series([], dtype=object)
         treatment = treat_mode.iloc[0] if not treat_mode.empty else TREAT_CONTROL
@@ -515,6 +568,34 @@ def compute_track_summary(df, mask, pixel_size=1.0, frame_interval=1.0):
     return summary
 
 
+def frame_lag_pairs(frames, lag):
+    """Index pairs (i, j) of one track with ``frames[j] - frames[i] == lag``.
+
+    TRAP: a track's rows are not consecutive frames -- the tracker drops
+    detections, and the "exclude border / interpolated" filters delete rows in
+    the middle of a track. Using the row offset as the time lag made a straight
+    1 px/frame track with a 15-frame hole read alpha = 1.42 instead of 2 and
+    D 6.7x the value of the same motion without the hole (audit 2026-12-12). ``frames`` must be sorted and unique.
+    """
+    f = np.asarray(frames, dtype=float)
+    j = np.searchsorted(f, f + lag)
+    ok = j < f.size
+    ok[ok] = f[j[ok]] == f[ok] + lag
+    return np.flatnonzero(ok), j[ok]
+
+
+def msd_by_lag(frames, xs, ys, max_lag=10):
+    """(lags, msd) of one track for lags 1..max_lag FRAMES that have >= 1 pair."""
+    xs, ys = np.asarray(xs, float), np.asarray(ys, float)
+    lags, msd = [], []
+    for lag in range(1, int(max_lag) + 1):
+        i, j = frame_lag_pairs(frames, lag)
+        if i.size:
+            lags.append(lag)
+            msd.append(float(np.mean((xs[j] - xs[i]) ** 2 + (ys[j] - ys[i]) ** 2)))
+    return np.asarray(lags, float), np.asarray(msd, float)
+
+
 def motility_metrics(frames, xs, ys, frame_interval=1.0):
     """Per-track motility descriptors beyond speed/displacement.
 
@@ -550,29 +631,27 @@ def motility_metrics(frames, xs, ys, frame_interval=1.0):
     net = float(np.sqrt((xs[-1] - xs[0]) ** 2 + (ys[-1] - ys[0]) ** 2))
     out["confinement_ratio"] = (net / total) if total > 0 else 0.0
 
-    # Turning angles between consecutive step vectors.
+    f = np.asarray(frames, dtype=float)
+    one = np.diff(f) == 1                   # steps that really span ONE frame
+
+    # Turning angles between consecutive one-frame steps (a step across a hole
+    # covers several frames and is not comparable with its neighbour).
     if n >= 3:
         v1 = np.stack([dx[:-1], dy[:-1]], axis=1)
         v2 = np.stack([dx[1:], dy[1:]], axis=1)
         n1 = np.linalg.norm(v1, axis=1)
         n2 = np.linalg.norm(v2, axis=1)
-        ok = (n1 > 0) & (n2 > 0)
+        ok = (n1 > 0) & (n2 > 0) & one[:-1] & one[1:]
         if ok.any():
             cos = np.einsum("ij,ij->i", v1[ok], v2[ok]) / (n1[ok] * n2[ok])
             cos = np.clip(cos, -1.0, 1.0)
             out["mean_turning_angle"] = float(np.mean(np.abs(np.arccos(cos))))
 
     # Diffusion coefficient from a short-lag MSD fit (MSD = 4 D t in 2-D).
-    max_lag = min(10, n - 1)
-    if max_lag >= 2:
-        lags, msd = [], []
-        for lag in range(1, max_lag + 1):
-            ddx = xs[lag:] - xs[:-lag]
-            ddy = ys[lag:] - ys[:-lag]
-            msd.append(float(np.mean(ddx ** 2 + ddy ** 2)))
-            lags.append(lag * frame_interval)
-        lags = np.asarray(lags)
-        msd = np.asarray(msd)
+    # Lags are real frame differences (frame_lag_pairs), never row offsets.
+    lags, msd = msd_by_lag(f, xs, ys, max_lag=10)
+    if lags.size >= 2:
+        lags = lags * frame_interval
         if np.ptp(lags) > 0:
             slope = np.polyfit(lags, msd, 1)[0]
             out["diffusion_coeff"] = float(slope / 4.0)
@@ -581,30 +660,26 @@ def motility_metrics(frames, xs, ys, frame_interval=1.0):
                 out["anomalous_exponent"] = float(
                     np.polyfit(np.log(lags[pos]), np.log(msd[pos]), 1)[0])
 
-    # Persistence time from velocity autocorrelation decay.
+    # Persistence time from the autocorrelation of the direction of one-frame
+    # steps, paired by the frame each step starts at.
     if n >= 4 and frame_interval > 0:
-        vx = dx / frame_interval
-        vy = dy / frame_interval
-        speeds = np.sqrt(vx ** 2 + vy ** 2)
-        ok = speeds > 0
+        speeds = np.sqrt(dx ** 2 + dy ** 2)
+        ok = one & (speeds > 0)
         if ok.sum() >= 3:
-            ux = vx[ok] / speeds[ok]
-            uy = vy[ok] / speeds[ok]
-            m = len(ux)
-            max_dt = min(10, m - 1)
-            ac = []
-            for dt in range(0, max_dt + 1):
-                if dt == 0:
-                    ac.append(1.0)
-                else:
-                    c = np.mean(ux[:-dt] * ux[dt:] + uy[:-dt] * uy[dt:])
-                    ac.append(float(c))
-            ac = np.asarray(ac)
+            ux = dx[ok] / speeds[ok]
+            uy = dy[ok] / speeds[ok]
+            t0 = f[:-1][ok]
+            ac_lag, ac = [0], [1.0]
+            for dt in range(1, 11):
+                i, j = frame_lag_pairs(t0, dt)
+                if i.size:
+                    ac_lag.append(dt)
+                    ac.append(float(np.mean(ux[i] * ux[j] + uy[i] * uy[j])))
+            ac_lag, ac = np.asarray(ac_lag), np.asarray(ac)
             # Time of first crossing below 1/e gives a robust persistence time.
-            thresh = 1.0 / np.e
-            below = np.where(ac < thresh)[0]
+            below = np.where(ac < 1.0 / np.e)[0]
             if below.size:
-                out["persistence_time"] = float(below[0] * frame_interval)
+                out["persistence_time"] = float(ac_lag[below[0]] * frame_interval)
     return out
 
 
@@ -953,7 +1028,7 @@ def nuclear_morphometry(mask):
         return pd.DataFrame(columns=cols)
     rows = []
     for f in range(mask.shape[0]):
-        plane = mask[f]
+        plane = tracked_plane(mask[f])
         if not plane.any():
             continue
         for r in regionprops(plane):
@@ -987,7 +1062,7 @@ def morphology_timeseries(mask):
     rows = []
     props = ("label", "area", "perimeter")
     for f in range(mask.shape[0]):
-        plane = mask[f]
+        plane = tracked_plane(mask[f])
         if not plane.any():
             continue
         table = regionprops_table(plane, properties=props)
