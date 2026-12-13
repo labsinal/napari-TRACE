@@ -241,6 +241,13 @@ def load_data(csv_path, mask_path, image_path, column_map,
     # Auto-flag mothers as Mitosis (new requirement).
     df = _auto_flag_mothers(df)
 
+    # Positions are continuous: a CSV with integer pos_x/pos_y loads as int64,
+    # and pandas 3 refuses to write a centroid (12.5) into it -- every sync and
+    # refine crashed. pandas 2 upcast silently.
+    for c in (COL_X, COL_Y):
+        if c in df.columns:
+            df[c] = df[c].astype(float)
+
     if COL_CLABEL not in df.columns:
         df[COL_CLABEL] = df[COL_TRACK]
     # Tables written before the phase column was renamed carry "treatment".

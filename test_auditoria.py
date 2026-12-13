@@ -255,3 +255,34 @@ def test_13_final_outcome_is_first_non_empty_everywhere():
                                      for f in range(8 + t)])])   # lives 9..12
     rep = analysis.detect_anomalies(d2, config.Thresholds(mitosis_life_mad_k=1.0))
     assert any("ID 1 " in m for m in rep.mitosis_anomalies)   # its lifetime was checked
+
+
+def test_14_timeline_dialog_with_pandas_string_columns():
+    """pandas 3 stores text as StringDtype by default; np.issubdtype cannot read
+    it and "Cell [A] over time" crashed on any text column (cito_status, 0.13.6).
+    astype("string") reproduces it on pandas 2 too."""
+    from curator import app  # noqa: F401  (creates the QApplication, as the UI tests do)
+    from curator.ui_panels import CellTimelineDialog
+    df = pd.DataFrame({"track_id": [1, 1, 1], "frame": [0, 1, 2],
+                       "nii": [3.1, 3.2, 3.0],
+                       "area_px": pd.array([10, 11, None], dtype="Int64"),
+                       "cito_status": pd.array(["a", None, "b"], dtype="string"),
+                       "interpolated": [False, True, False]})
+    dlg = CellTimelineDialog(None, 1, lambda t: df, lambda f: None)
+    items = [dlg.col.itemText(i) for i in range(dlg.col.count())]
+    assert items == ["nii", "area_px"]          # text and bool columns stay out
+    assert dlg.col.currentText() == "nii"
+    dlg.col.setCurrentText("area_px")           # draws a column holding pd.NA
+    assert len(dlg.ax.lines) >= 2
+    dlg.close()
+
+
+def test_15_integer_positions_load_as_float(tmp_path):
+    """A CSV with integer pos_x/pos_y loaded as int64, and pandas 3 refuses to
+    write a centroid (12.5) into it: sync/refine crashed (0.13.6)."""
+    from test_ui_smoke import _session
+    from curator import data_io
+    csv, mask_path, _ = _session(str(tmp_path))
+    df = data_io.load_data(csv, mask_path, mask_path, None)[0]
+    assert df["pos_x"].dtype == float and df["pos_y"].dtype == float
+    df.loc[df.index[0], "pos_x"] = 12.5          # what sync_masks does

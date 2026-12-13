@@ -33,6 +33,7 @@ validate that accepted batch with a random sample and an empirical error rate.
 - [Generated files](#generated-files)
 - [Recommended first-time workflow](#recommended-first-time-workflow)
 - [Known limitations](#known-limitations)
+- [Changes in 0.13.7](#changes-in-0137)
 - [Changes in 0.13.6](#changes-in-0136)
 
 ---
@@ -182,7 +183,7 @@ pip show napari-TRACE
 Every launch also prints one line naming the versions actually in use:
 
 ```text
-napari-TRACE 0.13.6 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
+napari-TRACE 0.13.7 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
 ```
 
 Keep that line with your results. Shape and texture features are computed
@@ -1383,6 +1384,23 @@ and round-trips with the file.
   prediction. This is intended (it prevents overshoot), but it means choosing
   "spline" does not guarantee a curved fill — the status message names the method
   actually used per fill.
+
+---
+
+## Changes in 0.13.7
+
+Two crashes with **pandas 3** (pandas 2 was not affected; no number changes):
+
+1. **"Cell [A] over time" crashed** when the table had any text column (e.g. a
+   `cito_status` column): pandas 3 stores text as its own string type, which the
+   dialog's numeric-column check could not read. Nullable columns (`Int64`, with
+   missing values) also plot now.
+2. **Sync and refine crashed on tables with integer positions**: pandas 3 no
+   longer turns an integer `pos_x`/`pos_y` column into decimals when a centroid
+   is written. Positions are loaded as decimals.
+
+The click-through UI scripts (`test_ui_smoke.py`, `test_all_plots.py`) now run
+inside the test suite (`test_ui_scripts.py`); before, `pytest` never ran them.
 
 ---
 
