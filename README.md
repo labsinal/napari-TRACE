@@ -181,7 +181,7 @@ pip show napari-TRACE
 Every launch also prints one line naming the versions actually in use:
 
 ```text
-napari-TRACE 0.13.4 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
+napari-TRACE 0.13.5 | python 3.11.9 | numpy 2.2.6 | pandas 2.3.3 | scikit-image 0.25.2 | napari 0.5.6
 ```
 
 Keep that line with your results. Shape and texture features are computed
@@ -1090,9 +1090,21 @@ legend.
 Readouts measured in the session (**Compute C/N ratio**, **Measure nuclear
 texture**) join the per-frame table of every plot as soon as they are computed:
 their columns appear in the Y lists of the temporal gradient, the trajectory
-timeseries and the custom plot, without saving first. In the plot that opens
-after a measurement and in the trajectory and custom plots grouped by
-`track_id`, hovering a line or point shows which track it belongs to.
+timeseries and the custom plot, without saving first.
+
+In every plot that draws one mark per cell (the boxplots of Lifetime,
+Migration, Motility and Area, the NMA scatter, the temporal gradient, the
+trajectories and the custom plot), hovering a line or point shows its track,
+and the frame when the point is one cell in one frame.
+
+**C/N ratio over time** and **Nuclear texture over time** (QUICK STATISTICS)
+open a window with the readout of every cell over time, one line per cell; it
+also opens by itself after each measurement. **Plot** picks the column.
+Hovering a line shows its track; clicking a line puts that track in [A] and
+highlights it; clicking or dragging elsewhere moves the movie, and the current
+frame is marked on the plot. **Focus** turns on the focus mode for the
+selected cell. Both readouts are cached per frame, so a new measurement
+recomputes only the frames whose masks or links changed.
 
 ### Fluorescence channels & features
 

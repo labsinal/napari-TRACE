@@ -338,6 +338,159 @@ class CellNucleiDialog(QDialog):
         self._run("attach", self.id_spin.value())
 
 
+class ReadoutPlotDialog(QDialog):
+    """A fluorescence readout over time, one line per cell, tied to the viewer.
+
+    ``table_cb()`` -> DataFrame with track_id, frame and the readout columns;
+    ``columns`` are the ones offered in **Plot**. Hovering a line names its
+    track; clicking a line puts that track in [A] (``select_cb``) and highlights
+    it; clicking or dragging elsewhere moves the movie (``jump_cb(frame)``).
+    **Focus** calls ``focus_cb(on, tid)``: the viewer's focus mode on the
+    selected cell. ``set_frame`` and ``set_selected`` follow the viewer.
+    """
+
+    def __init__(self, parent, title, table_cb, columns, default, jump_cb,
+                 select_cb, focus_cb=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(900, 560)
+        self.table_cb, self.jump_cb = table_cb, jump_cb
+        self.select_cb, self.focus_cb = select_cb, focus_cb
+        self.df, self.frame, self.selected = None, None, 0
+        self.lines, self._vline, self._tip, self._dragging = {}, None, None, False
+        lay = QVBoxLayout(self)
+        top = QHBoxLayout()
+        top.addWidget(QLabel("Plot:"))
+        self.col = QComboBox()
+        self.col.currentTextChanged.connect(lambda _t: self._plot())
+        top.addWidget(self.col, 1)
+        self.focus = QCheckBox("Focus")
+        self.focus.toggled.connect(
+            lambda on: self.focus_cb(on, self.selected) if self.focus_cb else None)
+        top.addWidget(self.focus)
+        lay.addLayout(top)
+        self.fig = Figure(figsize=(9, 5))
+        self.ax = self.fig.add_subplot(111)
+        self.canvas = FigureCanvas(self.fig)
+        self.canvas.mpl_connect("button_press_event", self._press)
+        self.canvas.mpl_connect("button_release_event", self._release)
+        self.canvas.mpl_connect("motion_notify_event", self._move)
+        lay.addWidget(self.canvas, 1)
+        self.hint = QLabel("Hover a line to see its track; click a line to select it; "
+                           "click or drag elsewhere to move the movie.")
+        lay.addWidget(self.hint)
+        self.refresh(columns, default)
+
+    # ---- data ----
+    def refresh(self, columns=None, default=None):
+        """Reload the table (after a new measurement) and redraw."""
+        self.df = self.table_cb()
+        keep = default or self.col.currentText()
+        if columns is not None:
+            self.col.blockSignals(True)
+            self.col.clear()
+            self.col.addItems([c for c in columns if c in self.df.columns])
+            if keep in columns:
+                self.col.setCurrentText(keep)
+            self.col.blockSignals(False)
+        self._plot()
+
+    def _plot(self):
+        ax, c = self.ax, self.col.currentText()
+        ax.clear()
+        self.lines, self._vline, self._tip = {}, None, None
+        if self.df is None or not c or c not in self.df:
+            ax.text(0.5, 0.5, "Nothing measured yet", ha="center", va="center",
+                    transform=ax.transAxes)
+            self.canvas.draw_idle()
+            return
+        d = self.df[[COL_TRACK, COL_FRAME, c]].dropna()
+        for tid, g in d.groupby(COL_TRACK):
+            g = g.sort_values(COL_FRAME)
+            (ln,) = ax.plot(g[COL_FRAME], g[c], lw=1.0, alpha=0.6,
+                            gid=f"track {int(tid)}")
+            self.lines[int(tid)] = ln
+        ax.set_xlabel("frame")
+        ax.set_ylabel(c)
+        ax.set_title(f"{c}: {len(self.lines)} cells")
+        x0 = self.frame if self.frame is not None else (d[COL_FRAME].min() if len(d) else 0)
+        self._vline = ax.axvline(x0, color="#C44E52", lw=1, ls="--")
+        self._tip = ax.annotate("", (0, 0), xytext=(8, 8), textcoords="offset points",
+                                fontsize=8, visible=False,
+                                bbox=dict(boxstyle="round", fc="w", alpha=0.9))
+        self._style()
+        self.fig.tight_layout()
+        self.canvas.draw_idle()
+
+    def _style(self):
+        sel = self.selected if self.selected in self.lines else 0
+        for tid, ln in self.lines.items():
+            if not sel:
+                ln.set_alpha(0.6), ln.set_linewidth(1.0), ln.set_zorder(2)
+            elif tid == sel:
+                ln.set_alpha(1.0), ln.set_linewidth(2.6), ln.set_zorder(5)
+            else:
+                ln.set_alpha(0.15), ln.set_linewidth(0.8), ln.set_zorder(2)
+
+    # ---- follow the viewer ----
+    def set_frame(self, frame):
+        self.frame = int(frame)
+        if self._vline is not None:
+            self._vline.set_xdata([self.frame, self.frame])
+            self.canvas.draw_idle()
+
+    def set_selected(self, tid):
+        self.selected = int(tid or 0)
+        self._style()
+        self.canvas.draw_idle()
+
+    def set_focus(self, on):
+        self.focus.blockSignals(True)
+        self.focus.setChecked(bool(on))
+        self.focus.blockSignals(False)
+
+    # ---- mouse ----
+    def _line_at(self, event):
+        for tid, ln in self.lines.items():
+            if ln.contains(event)[0]:
+                return tid
+        return 0
+
+    def _go(self, event):
+        if event.xdata is not None:
+            self.jump_cb(int(round(event.xdata)))
+
+    def _press(self, event):
+        if event.inaxes is not self.ax or event.button != 1:
+            return
+        tid = self._line_at(event)
+        if tid:
+            self.set_selected(tid)
+            self.select_cb(tid)
+        else:
+            self._dragging = True
+            self._go(event)
+
+    def _release(self, event):
+        self._dragging = False
+
+    def _move(self, event):
+        if event.inaxes is not self.ax:
+            return
+        if self._dragging:
+            self._go(event)
+            return
+        if self._tip is None:
+            return
+        tid = self._line_at(event)
+        if tid:
+            self._tip.xy = (event.xdata, event.ydata)
+            self._tip.set_text(f"track {tid}")
+        if bool(tid) != self._tip.get_visible() or tid:
+            self._tip.set_visible(bool(tid))
+            self.canvas.draw_idle()
+
+
 class CellTimelineDialog(QDialog):
     """One cell over time: a table (one row per frame) and a line plot.
 

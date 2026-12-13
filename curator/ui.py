@@ -56,6 +56,7 @@ from .dialogs import TreatmentDialog, ask_stack_or_folder
 from .tree_plot import lineage_tree_figure
 from .ui_panels import (DiagnosticsDialog, RelinkDialog, GapFillDialog,
                         CellPairingDialog, CellNucleiDialog, CellTimelineDialog,
+                        ReadoutPlotDialog,
                         TriageDialog, SwapDialog,
                         LineageEditorDialog, CompareCellDialog)
 from .validation_dialog import ValidationDialog
@@ -912,9 +913,10 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             focus_active["on"] = False
             btn_focus.text = "Focus mode: OFF  [f]"
         update_visuals()
-        tl = open_dialogs.get("timeline")      # keep its Focus box in step
-        if tl is not None and tl.isVisible():
-            tl.set_focus(focus_active["on"])
+        for key in ("timeline", "readout_cn", "readout_texture"):   # keep Focus boxes in step
+            tl = open_dialogs.get(key)
+            if tl is not None and tl.isVisible():
+                tl.set_focus(focus_active["on"])
 
     @id_a_input.changed.connect
     def _id_a_changed(value):
@@ -2133,6 +2135,68 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         readout_tables[path] = table
         extra_feature_tables[:] = list(readout_tables.values())
         _refresh_plot_columns()
+        for kind in ("cn", "texture"):
+            dlg = _readout_dlg(kind)
+            if dlg is not None:
+                dlg.refresh(_readout_columns(kind))
+
+    # ---- a readout over time, one line per cell, tied to the viewer ----
+    def _readout_dlg(kind):
+        dlg = open_dialogs.get(f"readout_{kind}")
+        return dlg if dlg is not None and dlg.isVisible() else None
+
+    def _readout_columns(kind):
+        cols = []
+        for path, (k, _p) in readout_specs.items():
+            t = readout_tables.get(path)
+            if k == kind and t is not None:
+                cols += [c for c in t.columns
+                         if c not in (COL_TRACK, COL_FRAME) and c not in cols]
+        return cols
+
+    def _readout_table():
+        return analysis.with_extra_tables(state.df[[COL_TRACK, COL_FRAME]],
+                                          extra_feature_tables)
+
+    def _open_readout_plot(kind, default=None):
+        cols = _readout_columns(kind)
+        if not cols:
+            return show_error("Compute the C/N ratio first." if kind == "cn"
+                              else "Measure the nuclear texture first.")
+        dlg = _readout_dlg(kind)
+        if dlg is None:
+            def _select(tid):
+                id_a_input.value = int(tid)
+
+            def _focus_on(on, tid):
+                if on and tid:
+                    id_a_input.value = int(tid)
+                if bool(on) != focus_active["on"]:
+                    _focus()
+                d = _readout_dlg(kind)
+                if d is not None:
+                    d.set_focus(focus_active["on"])
+            title = "C/N ratio over time" if kind == "cn" else "Nuclear texture over time"
+            dlg = ReadoutPlotDialog(None, title, _readout_table, cols, default,
+                                    lambda f: jump_to(f), _select, _focus_on)
+            open_dialogs[f"readout_{kind}"] = dlg
+        else:
+            dlg.refresh(cols, default)
+        dlg.set_selected(int(id_a_input.value or 0))
+        dlg.set_frame(current_frame())
+        dlg.set_focus(focus_active["on"])
+        dlg.show()
+        dlg.raise_()
+        return dlg
+
+    def _readouts_follow(event=None):
+        for kind in ("cn", "texture"):
+            dlg = _readout_dlg(kind)
+            if dlg is not None:
+                dlg.set_frame(current_frame())
+                dlg.set_selected(int(id_a_input.value or 0))
+    viewer.dims.events.current_step.connect(_readouts_follow)
+    id_a_input.changed.connect(_readouts_follow)
 
     def _run_readout(kind, params, stack):
         """(table, frames computed) for one readout, updating its cache."""
@@ -2170,13 +2234,8 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         keep, n = _run_readout("cn", _readout_params(name), stack)
         if keep is None or keep.empty:
             return show_error("No cells measured.")
-        try:
-            fig = stats.custom_plot(keep, "frame", f"{name}_cn_ratio", group_by="track_id",
-                                    kind="line", show_legend=False)
-            stats.show(fig)
-        except Exception:
-            pass
         show_info(_readout_note("C/N ratio", name, keep, n))
+        _open_readout_plot("cn", f"{name}_cn_ratio")
     btn_erk.clicked.connect(_erk_ktr)
 
     def _dsb_53bp1():
@@ -2189,6 +2248,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         if merged is None or merged.empty:
             return show_error("No cells measured.")
         show_info(_readout_note("Nuclear texture", name, merged, n))
+        _open_readout_plot("texture", f"{name}_nuc_median")
     btn_53bp1.clicked.connect(_dsb_53bp1)
 
     def _refresh_readouts():
@@ -2239,6 +2299,10 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     btn_nma = PushButton(text="Plot NMA")
     btn_compare = PushButton(text="Compare cell [A] vs dataset")
     btn_timeline = PushButton(text="Cell [A] over time")
+    btn_cn_plot = PushButton(text="C/N ratio over time")
+    btn_texture_plot = PushButton(text="Nuclear texture over time")
+    btn_cn_plot.clicked.connect(lambda: _open_readout_plot("cn"))
+    btn_texture_plot.clicked.connect(lambda: _open_readout_plot("texture"))
 
     btn_stats_lifetime = PushButton(text="Lifetime")
     btn_stats_migration = PushButton(text="Migration")
@@ -2811,7 +2875,8 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
 
     stats_sections = [
         _section("QUICK STATISTICS",
-                 [btn_nma, btn_compare, btn_timeline, btn_stats_lifetime, btn_stats_migration,
+                 [btn_nma, btn_compare, btn_timeline, btn_cn_plot, btn_texture_plot,
+                  btn_stats_lifetime, btn_stats_migration,
                   btn_stats_motility, btn_stats_area, btn_stats_growth,
                   btn_stats_outcomes, btn_stats_division, btn_stats_msd,
                   btn_stats_export]),

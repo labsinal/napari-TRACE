@@ -19,6 +19,7 @@ from __future__ import annotations
 import sys
 
 import numpy as np
+import matplotlib
 import matplotlib.pyplot as plt
 
 from . import lineage
@@ -152,7 +153,7 @@ def lineage_tree_figure(df, max_families=60, max_nodes=400,
     from matplotlib.colors import Normalize
     life = np.array([t1[n] - t0[n] for n in drawn], dtype=float)
     norm = Normalize(vmin=float(life.min()), vmax=float(max(life.max(), life.min() + 1e-9)))
-    cmap = plt.get_cmap("coolwarm")        # blue = short life, red = long
+    cmap = matplotlib.colormaps["coolwarm"]        # blue = short life, red = long
 
     # End marks sit half a frame past the last appearance, so a cell born in
     # the last frame (or seen once) does not hide its dot under its mark.
@@ -161,9 +162,11 @@ def lineage_tree_figure(df, max_families=60, max_nodes=400,
     marked = alive | left | died | senescent | either
     end_y = {n: t1[n] + (0.5 * step if n in marked else 0.0) for n in drawn}
     # Life lines: one vertical segment per cell, birth -> last appearance.
+    # point_labels: hovering a life line or a dot names the track (stats.show)
+    names = [f"track {int(n)}" for n in drawn]
     ax.add_collection(LineCollection(
         [[(pos_x[n], t0[n]), (pos_x[n], end_y[n])] for n in drawn],
-        colors=cmap(norm(life)), linewidths=3.0, zorder=1))
+        colors=cmap(norm(life)), linewidths=3.0, zorder=1)).point_labels = names
     # Division links, right angles only: across at the parent's last time,
     # then down to the daughter's birth.
     links = []
@@ -184,6 +187,7 @@ def lineage_tree_figure(df, max_families=60, max_nodes=400,
     # after her mother or sisters sit one column apart.
     sc = ax.scatter(xs, ys, s=70, c=life, cmap=cmap, norm=norm,
                     edgecolors="#2C3E50", linewidth=1.2, zorder=3)
+    sc.point_labels = names
     cb = fig.colorbar(sc, ax=ax, fraction=0.03, pad=0.02)
     cb.set_label(f"time alive in the movie ({unit}s)")
     # End marks, coloured like the cell's line.

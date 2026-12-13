@@ -30,9 +30,35 @@ from .config import (
 from . import analysis
 
 
+def tag_points(coll, tracks, frames=None):
+    """Give each point of a scatter its own hover label ("track 12, frame 3")."""
+    tracks = np.asarray(tracks)
+    if frames is None:
+        coll.point_labels = [f"track {int(t)}" for t in tracks]
+    else:
+        coll.point_labels = [f"track {int(t)}, frame {int(f)}"
+                             for t, f in zip(tracks, np.asarray(frames))]
+    return coll
+
+
+def _hover_label(art, event):
+    labels = getattr(art, "point_labels", None)
+    if labels is None:
+        return art.get_gid()
+    ind = art.contains(event)[1].get("ind", [])
+    return labels[ind[0]] if len(ind) else None
+
+
 def _hover_track_ids(fig):
-    """Hovering a line or point that carries a gid ("track 12") shows it."""
-    arts = [a for ax in fig.axes for a in (*ax.lines, *ax.collections) if a.get_gid()]
+    """Hovering a line or point that carries a track shows it.
+
+    Lines carry it as their gid ("track 12"); scatters made by
+    :func:`tag_points` carry one label per point.
+    """
+    arts = [a for ax in fig.axes for a in (*ax.lines, *ax.collections)
+            if a.get_gid() or getattr(a, "point_labels", None) is not None]
+    # topmost first, so a point drawn over a line wins
+    arts.sort(key=lambda a: -a.get_zorder())
     if not arts:
         return
     tips = {}
@@ -56,7 +82,7 @@ def _hover_track_ids(fig):
                                        textcoords="offset points", fontsize=8,
                                        bbox=dict(boxstyle="round", fc="w", alpha=0.9))
             tips[ax].xy = (event.xdata, event.ydata)
-            tips[ax].set_text(hit.get_gid())
+            tips[ax].set_text(_hover_label(hit, event))
             tips[ax].set_visible(True)
             changed = True
         if changed:
@@ -75,13 +101,15 @@ def show(fig):
 
 def box_with_points(ax, groups, title, ylabel):
     """Box plot with jittered points for a dict of label -> values."""
-    labels, data = [], []
+    labels, data, ids = [], [], []
     for lab, arr in groups.items():
+        tid = np.asarray(arr.index) if isinstance(arr, pd.Series) else None
         arr = np.asarray(arr, dtype=float)
-        arr = arr[~np.isnan(arr)]
-        if arr.size:
+        ok = ~np.isnan(arr)
+        if ok.any():
             labels.append(lab)
-            data.append(arr)
+            data.append(arr[ok])
+            ids.append(None if tid is None else tid[ok])
     if not data:
         ax.text(0.5, 0.5, "No data", ha="center", va="center")
         ax.set_title(title, fontweight="bold")
@@ -94,10 +122,12 @@ def box_with_points(ax, groups, title, ylabel):
         patch.set_alpha(0.6)
     for med in bp["medians"]:
         med.set_color("black")
-    for pos, arr in zip(positions, data):
+    for pos, arr, tid in zip(positions, data, ids):
         jitter = np.random.normal(0, 0.06, size=arr.size)
-        ax.scatter(np.full(arr.size, pos) + jitter, arr, s=14,
-                   color="black", alpha=0.35, zorder=3)
+        pts = ax.scatter(np.full(arr.size, pos) + jitter, arr, s=14,
+                         color="black", alpha=0.35, zorder=3)
+        if tid is not None:
+            tag_points(pts, tid)
     ax.set_xticks(positions)
     ax.set_xticklabels([f"{l}\n(n={d.size})" for l, d in zip(labels, data)])
     ax.set_ylabel(ylabel)
@@ -201,7 +231,7 @@ def gradient_over_time(df, mask, value="area", pixel_size=1.0, frame_interval=1.
     group_lookup = {} if is_time else _group_for_cellframe(df, group_by)
 
     # Collect (frame, value, group) per cell/frame pair.
-    frames_all, vals_all, groups_all = [], [], []
+    frames_all, vals_all, groups_all, tracks_all = [], [], [], []
 
     if value == "area":
         if mask is None:
@@ -211,6 +241,7 @@ def gradient_over_time(df, mask, value="area", pixel_size=1.0, frame_interval=1.
             for idv, ar in analysis.areas_for_frame(mask[f], px_area).items():
                 frames_all.append(f)
                 vals_all.append(ar)
+                tracks_all.append(idv)
                 if not is_time:
                     groups_all.append(group_lookup.get((int(f), int(idv)),
                                                         "No outcome"))
@@ -221,6 +252,7 @@ def gradient_over_time(df, mask, value="area", pixel_size=1.0, frame_interval=1.
         d = df.dropna(subset=[COL_FRAME, value, COL_TRACK])
         frames_all = d[COL_FRAME].to_numpy(dtype=float).tolist()
         vals_all = d[value].to_numpy(dtype=float).tolist()
+        tracks_all = d[COL_TRACK].to_numpy().tolist()
         if not is_time:
             for f, t in zip(d[COL_FRAME], d[COL_TRACK]):
                 groups_all.append(group_lookup.get((int(f), int(t)), "No outcome"))
@@ -231,6 +263,7 @@ def gradient_over_time(df, mask, value="area", pixel_size=1.0, frame_interval=1.
 
     frames_all = np.asarray(frames_all, dtype=float)
     vals_all = np.asarray(vals_all, dtype=float)
+    tracks_all = np.asarray(tracks_all)
 
     # Define the groups (boxes) and assign each point to one.
     if is_time:
@@ -278,15 +311,16 @@ def gradient_over_time(df, mask, value="area", pixel_size=1.0, frame_interval=1.
 
     # Points on top, coloured blue (early) -> red (late) by frame, jittered.
     norm = Normalize(vmin=frames_all.min(), vmax=frames_all.max())
-    cmap = cm.get_cmap(cmap_name)
+    cmap = matplotlib.colormaps[cmap_name]
     for i in range(len(box_labels)):
         sel = assign == i
         if not np.any(sel):
             continue
         jitter = np.random.normal(0, 0.08, size=int(sel.sum()))
-        ax.scatter(np.full(int(sel.sum()), positions[i]) + jitter, vals_all[sel],
-                   c=frames_all[sel], cmap=cmap, norm=norm, s=16, alpha=0.6,
-                   zorder=3, edgecolors="none")
+        tag_points(ax.scatter(np.full(int(sel.sum()), positions[i]) + jitter, vals_all[sel],
+                              c=frames_all[sel], cmap=cmap, norm=norm, s=16, alpha=0.6,
+                              zorder=3, edgecolors="none"),
+                   tracks_all[sel], frames_all[sel])
 
     sm = cm.ScalarMappable(norm=norm, cmap=cmap)
     sm.set_array([])
@@ -307,6 +341,12 @@ def gradient_over_time(df, mask, value="area", pixel_size=1.0, frame_interval=1.
 # Free-form request: customizable plotting
 # ---------------------------------------------------------------------------
 GROUPING_KEYS = (COL_FRAME, COL_TRACK, COL_TREATMENT, COL_OUTCOME)
+
+
+def _tag_rows(coll, rows):
+    if COL_TRACK in rows.columns:
+        tag_points(coll, rows[COL_TRACK],
+                   rows[COL_FRAME] if COL_FRAME in rows.columns else None)
 
 
 def custom_plot(df, x_col, y_col, group_by=None, agg="mean", kind="scatter",
@@ -340,7 +380,7 @@ def custom_plot(df, x_col, y_col, group_by=None, agg="mean", kind="scatter",
         for i, (key, g) in enumerate(d.groupby(group_by)):
             grp = g.groupby(x_col)[y_col].agg(agg).sort_index()
             color = GROUP_COLORS.get(str(key),
-                                     cm.get_cmap("tab10")(i % 10))
+                                     matplotlib.colormaps["tab10"](i % 10))
             ax.plot(grp.index, grp.values, marker="o", ms=3, linewidth=1.6,
                     label=str(key), color=color,
                     gid=f"{group_by} {key}")
@@ -348,10 +388,10 @@ def custom_plot(df, x_col, y_col, group_by=None, agg="mean", kind="scatter",
             ax.legend(title=group_by, fontsize=8, loc="best")
     elif group_by and group_by in d.columns and kind == "scatter":
         for i, (key, g) in enumerate(d.groupby(group_by)):
-            color = GROUP_COLORS.get(str(key), cm.get_cmap("tab10")(i % 10))
-            ax.scatter(g[x_col], g[y_col], s=16, alpha=0.5,
-                       label=str(key), color=color, edgecolors="none",
-                       gid=f"{group_by} {key}")
+            color = GROUP_COLORS.get(str(key), matplotlib.colormaps["tab10"](i % 10))
+            _tag_rows(ax.scatter(g[x_col], g[y_col], s=16, alpha=0.5,
+                                 label=str(key), color=color, edgecolors="none",
+                                 gid=f"{group_by} {key}"), g)
         if show_legend:
             ax.legend(title=group_by, fontsize=8, loc="best")
     else:
@@ -359,8 +399,8 @@ def custom_plot(df, x_col, y_col, group_by=None, agg="mean", kind="scatter",
             grp = d.groupby(x_col)[y_col].agg(agg).sort_index()
             ax.plot(grp.index, grp.values, marker="o", ms=3, color="#4C72B0")
         else:
-            ax.scatter(d[x_col], d[y_col], s=16, alpha=0.5,
-                       color="#4C72B0", edgecolors="none")
+            _tag_rows(ax.scatter(d[x_col], d[y_col], s=16, alpha=0.5,
+                                 color="#4C72B0", edgecolors="none"), d)
 
     ax.set_xlabel(x_col)
     ax.set_ylabel(y_col if not (group_by and kind == "line") else f"{agg}({y_col})")
@@ -909,6 +949,7 @@ def nma_scatter(df, mask, pixel_size=1.0, treatment_config=None,
         area = area * (pixel_size ** 2)
     nii = nm["nii"].to_numpy(dtype=float)
     tracks = nm["track_id"].to_numpy(dtype=int)
+    nm_frames = nm["frame"].to_numpy(dtype=int)
 
     outcomes = _final_outcome_per_track(df)
     colors = np.array([TRAJ_OUTCOME_COLORS.get(outcomes.get(int(t), "none"),
@@ -917,9 +958,11 @@ def nma_scatter(df, mask, pixel_size=1.0, treatment_config=None,
     if max_points and len(nii) > max_points:
         idx = np.random.choice(len(nii), int(max_points), replace=False)
         area, nii, colors = area[idx], nii[idx], colors[idx]
+        tracks, nm_frames = tracks[idx], nm_frames[idx]
 
     fig, ax = plt.subplots(figsize=(9, 8))
-    ax.scatter(nii, area, c=colors, s=12, alpha=0.5, edgecolors="none")
+    tag_points(ax.scatter(nii, area, c=colors, s=12, alpha=0.5, edgecolors="none"),
+               tracks, nm_frames)
 
     from matplotlib.lines import Line2D
     seen = set(outcomes.values())
@@ -951,11 +994,12 @@ def length_unit(pixel_size):
 
 
 def lifetime_figure(summary, frame_interval):
-    treat_groups = {t: summary.loc[summary[COL_TREATMENT] == t, "lifetime"].values
+    summary = summary.set_index(COL_TRACK, drop=False)
+    treat_groups = {t: summary.loc[summary[COL_TREATMENT] == t, "lifetime"]
                     for t in summary[COL_TREATMENT].unique()}
     mito_groups = {
-        "mitotic": summary.loc[summary.is_mitotic, "lifetime"].values,
-        "non-mitotic": summary.loc[~summary.is_mitotic, "lifetime"].values,
+        "mitotic": summary.loc[summary.is_mitotic, "lifetime"],
+        "non-mitotic": summary.loc[~summary.is_mitotic, "lifetime"],
     }
     unit = time_unit(frame_interval)
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
@@ -965,11 +1009,12 @@ def lifetime_figure(summary, frame_interval):
 
 
 def migration_figure(summary, pixel_size, frame_interval):
+    summary = summary.set_index(COL_TRACK, drop=False)
     lu, tu = length_unit(pixel_size), time_unit(frame_interval)
     groups = sorted(summary[COL_TREATMENT].unique())
-    speed = {t: summary.loc[summary[COL_TREATMENT] == t, "mean_speed"].values for t in groups}
-    disp = {t: summary.loc[summary[COL_TREATMENT] == t, "net_displacement"].values for t in groups}
-    direction = {t: summary.loc[summary[COL_TREATMENT] == t, "directionality"].values for t in groups}
+    speed = {t: summary.loc[summary[COL_TREATMENT] == t, "mean_speed"] for t in groups}
+    disp = {t: summary.loc[summary[COL_TREATMENT] == t, "net_displacement"] for t in groups}
+    direction = {t: summary.loc[summary[COL_TREATMENT] == t, "directionality"] for t in groups}
     fig, axes = plt.subplots(1, 3, figsize=(15, 5))
     box_with_points(axes[0], speed, "Mean speed", f"Speed ({lu}/{tu})")
     box_with_points(axes[1], disp, "Net displacement", f"Displacement ({lu})")
@@ -978,12 +1023,13 @@ def migration_figure(summary, pixel_size, frame_interval):
 
 
 def motility_figure(summary, pixel_size, frame_interval):
+    summary = summary.set_index(COL_TRACK, drop=False)
     """Boxplots of the richer motility metrics by experiment phase."""
     lu, tu = length_unit(pixel_size), time_unit(frame_interval)
     groups = sorted(summary[COL_TREATMENT].unique())
 
     def by_group(col):
-        return {t: summary.loc[summary[COL_TREATMENT] == t, col].dropna().values for t in groups}
+        return {t: summary.loc[summary[COL_TREATMENT] == t, col].dropna() for t in groups}
 
     fig, axes = plt.subplots(1, 4, figsize=(18, 5))
     box_with_points(axes[0], by_group("diffusion_coeff"),
@@ -1071,8 +1117,9 @@ def msd_figure(df, pixel_size, frame_interval, max_lag=20):
 
 
 def area_figure(summary, df, mask, pixel_size, treatment_config, max_frame):
+    summary = summary.set_index(COL_TRACK, drop=False)
     lu = length_unit(pixel_size)
-    area_groups = {t: summary.loc[summary[COL_TREATMENT] == t, "mean_area"].values
+    area_groups = {t: summary.loc[summary[COL_TREATMENT] == t, "mean_area"]
                    for t in sorted(summary[COL_TREATMENT].unique())}
     px_area = pixel_size ** 2
     frames, mean_areas = [], []

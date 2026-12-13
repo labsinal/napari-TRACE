@@ -277,24 +277,35 @@ def main():
         "the open cell window did not pick up the new readout"
     # -- the readout is cached per frame: a click, an edit, a save, a reopening
     from curator import readout_cache as rc
+    _click("Measure nuclear texture")
     done, orig = [], rc.cn_readout
+    tdone, torig = [], rc.texture_readout
     def _spy(*a, **k):
         r = orig(*a, **k)
         done.append(r[1])
         return r
-    rc.cn_readout = _spy
+    def _tspy(*a, **k):
+        r = torig(*a, **k)
+        tdone.append(r[1])
+        return r
+    rc.cn_readout, rc.texture_readout = _spy, _tspy
     _click("Compute C/N ratio")
     assert done[-1] == 0, f"nothing changed, yet {done[-1]} frames recomputed"
+    _click("Measure nuclear texture")
+    assert tdone[-1] == 0, f"texture: nothing changed, yet {tdone[-1]} frames recomputed"
     state.mask[1][state.mask[1] == 1] = 0                # erase cell 1 in frame 1
     labels_layer = viewer.layers[[L.name for L in viewer.layers
                                   if L.__class__.__name__ == "Labels"][0]]
     _click("Compute C/N ratio")
     assert done[-1] == 1, f"one frame edited, {done[-1]} recomputed"
-    n_before = len(done)
+    _click("Measure nuclear texture")
+    assert tdone[-1] == 1, f"texture: one frame edited, {tdone[-1]} recomputed"
+    n_before, tn_before = len(done), len(tdone)
     _click("SAVE ALL")
     assert len(done) == n_before + 1, "save did not refresh the readout"
     assert done[-1] == 0, f"save recomputed {done[-1]} frames already up to date"
-    rc.cn_readout = orig
+    assert len(tdone) == tn_before + 1 and tdone[-1] == 0, "texture not refreshed at save"
+    rc.cn_readout, rc.texture_readout = orig, torig
     old_combos = set(map(id, _items_with("_cn_ratio")))
     viewer.close()
     df2, masks2, images2, *_ = data_io.load_data(csv, mask_path, mask_path, None)
@@ -303,10 +314,12 @@ def main():
                              Thresholds(min_valid_frames=1), None)
     fresh = [cb for cb in _items_with("_cn_ratio") if id(cb) not in old_combos]
     assert len(fresh) == 4, f"reopened session offers C/N in {len(fresh)} lists, not 4"
-    rc.cn_readout = _spy
+    assert _items_with("_nuc_median"), "reopened session lost the texture columns"
+    rc.cn_readout, rc.texture_readout = _spy, _tspy
     _click("SAVE ALL")
     assert done[-1] == 0, f"first save after reopening recomputed {done[-1]} frames"
-    rc.cn_readout = orig
+    assert tdone[-1] == 0, f"texture: first save after reopening recomputed {tdone[-1]}"
+    rc.cn_readout, rc.texture_readout = orig, torig
     viewer.close()
     print("UI SMOKE OK", work)
 

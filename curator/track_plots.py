@@ -243,7 +243,7 @@ def track_series(df, y, mask=None, pixel_size=1.0, frame_interval=1.0,
         if smooth and smooth > 1:
             yv = pd.Series(yv).rolling(smooth, min_periods=1, center=True).mean().to_numpy()
         color = OUTCOME_COLORS.get(outcome.get(int(tid), "none"), DEFAULT_LINE_COLOR)
-        ax.plot(frames, yv, color=color, alpha=0.65, linewidth=1.2)
+        ax.plot(frames, yv, color=color, alpha=0.65, linewidth=1.2, gid=f"track {int(tid)}")
         # Label the last point with the track id, like the reference figures.
         finite = np.isfinite(yv)
         if finite.any():
@@ -289,7 +289,7 @@ def spider_plot(df, pixel_size=1.0, min_frames=2, title="Spider Plot Global"):
         xs = (g[COL_X].to_numpy(float) - g[COL_X].iloc[0]) * pixel_size
         ys = (g[COL_Y].to_numpy(float) - g[COL_Y].iloc[0]) * pixel_size
         color = OUTCOME_COLORS.get(outcome.get(int(tid), "none"), DEFAULT_LINE_COLOR)
-        ax.plot(xs, ys, color=color, alpha=0.6, linewidth=1.2)
+        ax.plot(xs, ys, color=color, alpha=0.6, linewidth=1.2, gid=f"track {int(tid)}")
         ax.annotate(str(int(tid)), (xs[-1], ys[-1]), fontsize=7,
                     color=color, fontweight="bold")
 
@@ -411,7 +411,7 @@ def windowed_metric(df, metric, window=11, mask=None, value_col=None,
         if not centres:
             continue
         color = OUTCOME_COLORS.get(outcome.get(int(tid), "none"), DEFAULT_LINE_COLOR)
-        ax.plot(centres, out_vals, color=color, alpha=0.6, linewidth=1.1)
+        ax.plot(centres, out_vals, color=color, alpha=0.6, linewidth=1.1, gid=f"track {int(tid)}")
         ax.annotate(str(int(tid)), (centres[-1], out_vals[-1]), fontsize=7,
                     color=color, fontweight="bold")
         drew += 1
