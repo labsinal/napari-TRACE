@@ -33,6 +33,7 @@ validate that accepted batch with a random sample and an empirical error rate.
 - [Generated files](#generated-files)
 - [Recommended first-time workflow](#recommended-first-time-workflow)
 - [Known limitations](#known-limitations)
+- [Changes in 0.13.8](#changes-in-0138)
 - [Changes in 0.13.7](#changes-in-0137)
 - [Changes in 0.13.6](#changes-in-0136)
 
@@ -1384,6 +1385,18 @@ and round-trips with the file.
   prediction. This is intended (it prevents overshoot), but it means choosing
   "spline" does not guarantee a curved fill — the status message names the method
   actually used per fill.
+
+---
+
+## Changes in 0.13.8
+
+**Reopening a folder before its first save crashed** with `could not convert
+string 'man_track0000.tif' to int64`. Building a stack writes a
+`<stack>.frames.txt` sidecar listing the source frames; folder discovery took it
+for the tracking table (`seg_tracked_stack.tif.frames.txt` sorts first and
+contains "track") and read it as a CTC `res_track.txt`. Sidecars are now skipped
+when looking for the table. No number changes. Regression test in
+`test_frame_matching.py`.
 
 ---
 
