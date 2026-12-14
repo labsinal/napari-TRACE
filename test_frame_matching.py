@@ -73,6 +73,16 @@ def test_no_sidecar_returns_empty_rather_than_raising(tmp_path):
     assert io_adapters.stack_frame_names(str(tmp_path / "nope.tif")) == []
 
 
+def test_sidecar_is_never_taken_for_the_tracking_table(tmp_path):
+    # Reopening a folder whose mask stack was built from seg_tracked/ (KakaJulia
+    # A1/3): "seg_tracked_stack.tif.frames.txt" sorts before the real table and
+    # also contains "track", so it was read as a CTC res_track.txt and crashed.
+    for name in ("seg_tracked_stack.tif.frames.txt", "tracking_trackastra.csv"):
+        (tmp_path / name).write_text("man_track0000.tif\n")
+    csv_path = io_adapters.resolve_paths(str(tmp_path))[0]
+    assert os.path.basename(csv_path) == "tracking_trackastra.csv"
+
+
 if __name__ == "__main__":
     import tempfile, pathlib
     for name, fn in sorted(globals().items()):

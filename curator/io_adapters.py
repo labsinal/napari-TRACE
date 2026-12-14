@@ -205,7 +205,10 @@ def resolve_paths(folder):
         files = [e for e in entries if os.path.isfile(os.path.join(folder, e))]
         subdirs = [e for e in entries if os.path.isdir(os.path.join(folder, e))]
 
-        csvs = [f for f in files if f.lower().endswith((".csv", ".txt"))]
+        # A stack's "<stack>.frames.txt" sidecar is a list of filenames, not a
+        # table; "seg_tracked_stack.tif.frames.txt" even matches "track" below.
+        csvs = [f for f in files if f.lower().endswith((".csv", ".txt"))
+                and not f.lower().endswith(".frames.txt")]
         tifs = [f for f in files if f.lower().endswith((".tif", ".tiff"))]
 
         if csvs:
