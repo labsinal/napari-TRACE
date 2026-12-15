@@ -26,9 +26,28 @@ from .config import (
     COL_TREATMENT, COL_TREATMENT_LEGACY, OUTCOME_MITOSIS, TREAT_CONTROL, COL_BORDER,
 )
 from . import io_adapters
+from .log import get_logger
+
+_log = get_logger("data_io")
 
 METADATA_FILE = "curator_meta.json"
 BACKUP_DIRNAME = "backups"
+
+
+def lazy_imread(path: str, prefer_memmap: bool = True) -> np.ndarray:
+    """Read a TIFF stack using read-only memory mapping when possible.
+
+    Uncompressed contiguous stacks map directly from disk (avoiding loading
+    multi-gigabyte raw/fluorescence stacks into RAM). Compressed or non-
+    contiguous TIFFs fall back transparently to ``tifffile.imread``.
+    """
+    if prefer_memmap:
+        try:
+            arr = tifffile.memmap(path, mode="r")
+            return arr
+        except Exception:
+            pass
+    return tifffile.imread(path)
 
 
 # ---------------------------------------------------------------------------
@@ -200,7 +219,8 @@ def _auto_flag_mothers(df):
 
 
 def load_data(csv_path, mask_path, image_path, column_map,
-              mask_folder=None, image_folder=None, work_dir=None):
+              mask_folder=None, image_folder=None, work_dir=None,
+              lazy_images: bool = True):
     """Load and standardize the table plus the mask and image stacks.
 
     Outcome/parent columns are preserved when present. When the parent column
@@ -270,21 +290,23 @@ def load_data(csv_path, mask_path, image_path, column_map,
     else:
         masks = tifffile.imread(mask_path).astype(np.uint32)
 
-    # Image stack.
+    # Image stack (read-only: memory-map when contiguous to save RAM).
     if image_path is None and image_folder is not None:
         stack_name = os.path.basename(image_folder.rstrip("/\\")) + "_stack.tif"
         base = work_dir or os.path.dirname(csv_path)
         stack_path = os.path.join(base, stack_name)
         if os.path.exists(stack_path):
-            images = tifffile.imread(stack_path)
+            images = lazy_imread(stack_path, prefer_memmap=lazy_images)
         else:
-            images = io_adapters.build_stack_from_folder(image_folder, stack_path)
+            images = io_adapters.build_stack_from_folder(
+                image_folder, stack_path, lazy=lazy_images)
         image_path = stack_path
     else:
-        images = tifffile.imread(image_path)
+        images = lazy_imread(image_path, prefer_memmap=lazy_images)
 
     warnings = check_image_mask_coherence(images, masks)
     for w in warnings:
+        _log.warning(w)
         print("WARNING:", w)
 
     # Border-contact flag (separate from biological outcome). Preserve an

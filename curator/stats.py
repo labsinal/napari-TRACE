@@ -90,7 +90,17 @@ def _hover_track_ids(fig):
     fig.canvas.mpl_connect("motion_notify_event", on_move)
 
 
+_LAST_FIGURE = None
+
+
+def last_figure():
+    """Return the most recently shown matplotlib Figure (for publication export)."""
+    return _LAST_FIGURE
+
+
 def show(fig):
+    global _LAST_FIGURE
+    _LAST_FIGURE = fig
     _hover_track_ids(fig)
     fig.tight_layout()
     try:
@@ -99,8 +109,21 @@ def show(fig):
         plt.show()
 
 
-def box_with_points(ax, groups, title, ylabel):
-    """Box plot with jittered points for a dict of label -> values."""
+def save_publication_figure(fig, path: str, dpi: int = 300) -> str:
+    """Save a figure in publication quality (PNG/SVG/PDF with editable vector fonts)."""
+    with plt.rc_context({"pdf.fonttype": 42, "ps.fonttype": 42, "svg.fonttype": "none"}):
+        fig.tight_layout()
+        fig.savefig(path, dpi=int(dpi), bbox_inches="tight")
+    return path
+
+
+def box_with_points(ax, groups, title, ylabel, show_stats: bool = True):
+    """Box plot with jittered points for a dict of label -> values.
+
+    When ``show_stats`` is True and at least two groups have >= 2 finite values,
+    annotates the non-parametric test result (Mann-Whitney U + Cliff's delta
+    for 2 groups; Kruskal-Wallis for 3+ groups).
+    """
     labels, data, ids = [], [], []
     for lab, arr in groups.items():
         tid = np.asarray(arr.index) if isinstance(arr, pd.Series) else None
@@ -133,6 +156,20 @@ def box_with_points(ax, groups, title, ylabel):
     ax.set_ylabel(ylabel)
     ax.set_title(title, fontweight="bold")
     ax.grid(axis="y", alpha=0.3)
+
+    if show_stats:
+        from . import biostats
+        cmp = biostats.compare_groups(dict(zip(labels, data)))
+        if cmp.get("test") and np.isfinite(cmp.get("pvalue", np.nan)):
+            pstr = biostats.format_pvalue(cmp["pvalue"])
+            if cmp["test"] == "Mann-Whitney U" and np.isfinite(cmp.get("effect_size", np.nan)):
+                note = f"MWU {pstr}, δ={cmp['effect_size']:+.2f}"
+            else:
+                note = f"KW {pstr}"
+            ax.text(0.02, 0.97, note, transform=ax.transAxes,
+                    va="top", ha="left", fontsize=8,
+                    bbox=dict(boxstyle="round,pad=0.25", fc="white",
+                              ec="#cccccc", alpha=0.88))
 
 
 def shade_treatment(ax, treatment_config, max_frame):

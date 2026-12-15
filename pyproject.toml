@@ -42,14 +42,33 @@ dependencies = [
 # the only thing here that needs OpenCV, so it stays optional -- but without it
 # the loader can only report that the alignment was not verified.
 align = ["opencv-python-headless>=4.8"]
+geff = ["zarr>=2.16"]
+parquet = ["pyarrow>=14"]
 
 # Lets forNMA (or anyone) launch the curator from the installed environment
 # without knowing the source folder: `napari-trace` or `python -m curator.app`.
 [project.scripts]
 napari-trace = "curator.app:main"
 
+[project.entry-points."napari.manifest"]
+napari-TRACE = "curator:napari.yaml"
+
 [tool.setuptools.dynamic]
 version = { attr = "curator.__version__" }
 
 [tool.setuptools.packages.find]
 include = ["curator*"]
+
+[tool.setuptools.package-data]
+curator = ["napari.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82"]

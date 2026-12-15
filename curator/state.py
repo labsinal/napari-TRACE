@@ -27,6 +27,7 @@ State encapsulation.
 from __future__ import annotations
 
 from typing import Iterable, Optional
+import zlib
 
 import numpy as np
 import pandas as pd
@@ -101,8 +102,10 @@ class IDPool:
 class _UndoEntry:
     """One reversible step: a dataframe snapshot plus selected mask planes.
 
-    If ``full`` is set, ``planes`` holds the entire stack; otherwise it maps
-    frame index -> copied 2-D plane for only the frames the action dirtied.
+    If ``full`` is set, ``planes`` holds a lossless zlib-compressed snapshot
+    ``(bytes, shape, dtype)`` of the entire stack (label masks are mostly zeros
+    and compress 20x-50x at level 1); otherwise it maps frame index -> copied
+    2-D plane for only the frames the action dirtied.
     """
 
     __slots__ = ("df", "planes", "full", "label")
@@ -114,6 +117,16 @@ class _UndoEntry:
         self.label = label
 
 
+def _compress_stack(arr: np.ndarray) -> tuple[bytes, tuple[int, ...], np.dtype]:
+    c = np.ascontiguousarray(arr)
+    return (zlib.compress(c.tobytes(), level=1), c.shape, c.dtype)
+
+
+def _decompress_stack(packed: tuple[bytes, tuple[int, ...], np.dtype]) -> np.ndarray:
+    raw, shape, dtype = packed
+    return np.frombuffer(zlib.decompress(raw), dtype=dtype).reshape(shape).copy()
+
+
 class CuratorState:
     """Owns the mutable curation state (dataframe + mask) and its undo history."""
 
@@ -123,6 +136,7 @@ class CuratorState:
         self.mask = mask
         self.max_history = max_history
         self._history: list[_UndoEntry] = []
+        self._redo: list[_UndoEntry] = []
         self.pool = IDPool.from_state(df, mask)
         # The UI sets this so the state can refresh the on-screen layer after
         # an undo. Kept as a plain callable to avoid importing Qt here.
@@ -167,7 +181,7 @@ class CuratorState:
             Human-readable action name, surfaced on undo.
         """
         if full or frames is None:
-            planes = self.mask.copy()
+            planes = _compress_stack(self.mask)
             full = True
         else:
             planes = {}
@@ -177,20 +191,29 @@ class CuratorState:
                     planes[f] = self.mask[f].copy()
         entry = _UndoEntry(self.df.copy(deep=True), planes, full, label)
         self._history.append(entry)
+        self._redo.clear()
         if len(self._history) > self.max_history:
             self._history.pop(0)
 
     def can_undo(self) -> bool:
         return bool(self._history)
 
-    def undo(self) -> str:
-        """Revert the last snapshot. Returns a status message."""
-        if not self._history:
-            return ""
-        entry = self._history.pop()
+    def can_redo(self) -> bool:
+        return bool(self._redo)
+
+    def _capture_for(self, entry: _UndoEntry) -> _UndoEntry:
+        """Snapshot the current state matching the granularity of ``entry``."""
+        if entry.full:
+            planes = _compress_stack(self.mask)
+        else:
+            planes = {f: self.mask[f].copy() for f in entry.planes
+                      if 0 <= f < self.mask.shape[0]}
+        return _UndoEntry(self.df.copy(deep=True), planes, entry.full, entry.label)
+
+    def _apply_entry(self, entry: _UndoEntry) -> None:
         self.df = entry.df
         if entry.full:
-            self.mask = entry.planes
+            self.mask = _decompress_stack(entry.planes)
             if self._mask_layer is not None:
                 self._mask_layer.data = self.mask
         else:
@@ -198,10 +221,32 @@ class CuratorState:
                 self.mask[f] = plane
             if self._mask_layer is not None:
                 self._mask_layer.refresh()
+
+    def undo(self) -> str:
+        """Revert the last snapshot (pushing current state onto redo). Returns a label."""
+        if not self._history:
+            return ""
+        entry = self._history.pop()
+        self._redo.append(self._capture_for(entry))
+        if len(self._redo) > self.max_history:
+            self._redo.pop(0)
+        self._apply_entry(entry)
+        return entry.label or "action"
+
+    def redo(self) -> str:
+        """Re-apply the last undone snapshot. Returns a status message."""
+        if not self._redo:
+            return ""
+        entry = self._redo.pop()
+        self._history.append(self._capture_for(entry))
+        if len(self._history) > self.max_history:
+            self._history.pop(0)
+        self._apply_entry(entry)
         return entry.label or "action"
 
     def clear_history(self) -> None:
         self._history.clear()
+        self._redo.clear()
 
     # -- Mask helpers ----------------------------------------------------
     def set_mask_plane(self, frame: int, plane: np.ndarray) -> None:

@@ -113,6 +113,43 @@ def _update(csv_path, params, hashes, view, compute, post=None):
     return table, len(todo)
 
 
+class _FrameIndexView:
+    """Zero-copy frame-indexed view over a 3-D stack (preserves memmap backing).
+
+    NumPy fancy indexing ``stack[idx]`` copies every selected frame into a new
+    contiguous array in RAM. This lightweight view exposes ``shape``, ``ndim``,
+    ``dtype``, ``__len__``, and ``__getitem__`` so frame-by-frame consumers
+    (``measure_intensity``, ``haralick_features``, ``lbp_features``,
+    ``nuclear_morphometry``) read only one plane at a time without copying.
+    """
+
+    def __init__(self, arr, idx):
+        self._arr = arr
+        self._idx = np.asarray(idx, dtype=int)
+        self.shape = (len(self._idx),) + tuple(arr.shape[1:])
+        self.ndim = arr.ndim
+        self.dtype = arr.dtype
+
+    def __len__(self):
+        return len(self._idx)
+
+    def __getitem__(self, item):
+        if isinstance(item, (int, np.integer)):
+            return self._arr[int(self._idx[int(item)])]
+        if isinstance(item, tuple) and len(item) >= 1 and isinstance(item[0], (int, np.integer)):
+            return self._arr[(int(self._idx[int(item[0])]),) + item[1:]]
+        return np.asarray(self._arr)[self._idx[item]]
+
+
+def _view(arr, sel, idx):
+    """Return ``arr`` untouched for a full slice, or a zero-copy ``_FrameIndexView``."""
+    if arr is None:
+        return None
+    if sel == slice(None):
+        return arr
+    return _FrameIndexView(arr, idx)
+
+
 def _subset(frames, T):
     """Index for the frames to compute: a slice (no copy) for the whole movie."""
     idx = np.asarray(frames, dtype=int)
@@ -153,13 +190,13 @@ def cn_readout(csv_path, params, stack, mask, roi=None, cell_mask=None, links=No
     def compute(frames, frozen):
         sel, idx = _subset(frames, T)
         df = fluorescence.measure_intensity(
-            stack[sel], mask[sel], channel_name=name,
+            _view(stack, sel, idx), _view(mask, sel, idx), channel_name=name,
             dilation=int(params["dilation"]), gap=int(params["gap"]),
-            background_roi=(roi[sel] if roi is not None and roi.ndim == 3 else roi),
+            background_roi=(_view(roi, sel, idx) if roi is not None and roi.ndim == 3 else roi),
             background_mode=params["background_mode"],
             use_ellipse=bool(params["ellipse"]),
             neighbor_gap=int(params["neighbor_gap"]), on_warning=on_warning,
-            cell_mask=None if cell_mask is None else cell_mask[sel],
+            cell_mask=_view(cell_mask, sel, idx),
             cell_links=_sub_links(links, idx))
         df["frame"] = idx[df["frame"].to_numpy(dtype=int)]
         return df[["track_id", "frame"] + cols], None
@@ -177,15 +214,16 @@ def texture_readout(csv_path, params, stack, mask, roi=None, view_cell=None,
 
     def compute(frames, frozen):
         sel, idx = _subset(frames, T)
+        sv, mv = _view(stack, sel, idx), _view(mask, sel, idx)
         inten = fluorescence.measure_intensity(
-            stack[sel], mask[sel], channel_name=name,
+            sv, mv, channel_name=name,
             dilation=int(params["dilation"]), gap=int(params["gap"]),
-            background_roi=(roi[sel] if roi is not None and roi.ndim == 3 else roi),
+            background_roi=(_view(roi, sel, idx) if roi is not None and roi.ndim == 3 else roi),
             background_mode=params["background_mode"],
             use_ellipse=bool(params["ellipse"]),
             neighbor_gap=int(params["neighbor_gap"]), on_warning=on_warning)
         hara = fluorescence.haralick_features(
-            stack[sel], mask[sel], channel_name=name,
+            sv, mv, channel_name=name,
             background_mode=params["background_mode"],
             vmin=None if frozen is None else frozen["vmin"],
             vmax=None if frozen is None else frozen["vmax"])
@@ -247,22 +285,23 @@ def channel_readout(csv_path, params, stack, mask, cell_mask=None, links=None,
 
     def compute(frames, frozen):
         sel, idx = _subset(frames, T)
+        sv, mv = _view(stack, sel, idx), _view(mask, sel, idx)
         out = fluorescence.measure_intensity(
-            stack[sel], mask[sel], channel_name=name,
+            sv, mv, channel_name=name,
             dilation=int(params["dilation"]), gap=int(params["gap"]),
             background_mode=params["background_mode"],
             use_ellipse=bool(params["ellipse"]),
             neighbor_gap=int(params["neighbor_gap"]),
-            cell_mask=None if cell_mask is None else cell_mask[sel],
+            cell_mask=_view(cell_mask, sel, idx),
             cell_links=_sub_links(links, idx))
         if texture:
             hara = fluorescence.haralick_features(
-                stack[sel], mask[sel], channel_name=name,
+                sv, mv, channel_name=name,
                 background_mode=params["background_mode"],
                 vmin=None if frozen is None else frozen["vmin"],
                 vmax=None if frozen is None else frozen["vmax"])
             frozen = frozen or hara.attrs.get("texture")
-            lbp = fluorescence.lbp_features(stack[sel], mask[sel], channel_name=name)
+            lbp = fluorescence.lbp_features(sv, mv, channel_name=name)
             out = (out.merge(hara, on=["track_id", "frame"], how="left")
                       .merge(lbp, on=["track_id", "frame"], how="left"))
         out["frame"] = idx[out["frame"].to_numpy(dtype=int)]
@@ -273,3 +312,26 @@ def channel_readout(csv_path, params, stack, mask, cell_mask=None, links=None,
     if meta.get("frozen"):
         table.attrs["texture"] = meta["frozen"]
     return table, n
+
+
+def morphometry_readout(csv_path, mask):
+    """Per-(frame, track_id) nuclear morphometry, recomputing only edited frames.
+
+    Cached next to the exported tables when ``write_all(..., cache=True)`` runs,
+    so saving after editing a single frame does not re-run ``regionprops`` and
+    minimum-rotated-rectangle fits over the whole movie.
+    """
+    from . import analysis
+    T = mask.shape[0]
+    params = {"kind": "morphometry", "version": VERSION}
+    hashes = frame_hashes(mask)
+
+    def compute(frames, frozen):
+        sel, idx = _subset(frames, T)
+        out = analysis.nuclear_morphometry(_view(mask, sel, idx))
+        if not out.empty:
+            out = out.copy()
+            out["frame"] = idx[out["frame"].to_numpy(dtype=int)]
+        return out, None
+
+    return _update(csv_path, params, hashes, None, compute)

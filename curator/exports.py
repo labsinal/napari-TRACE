@@ -85,8 +85,12 @@ def subset_tracks(df, track_ids):
 def features_table(df, mask, pixel_size=1.0, frame_interval=1.0,
                    channels=None, ring_opts=None, texture=True,
                    extra_tables=None, time_table=None, cell_mask=None, cell_links=None,
-                   cache_prefix=None):
+                   cache_prefix=None, morphometry=None):
     """One row per (track, frame): morphometry + per-step migration.
+
+    ``morphometry`` is an already computed ``analysis.nuclear_morphometry(mask)``
+    table; SAVE ALL passes it so the (slow) shape measurement runs once for the
+    features, windows and summary tables instead of three times.
 
     ``cache_prefix`` (a path prefix, e.g. ``exports/<base>``) caches each marked
     channel's features per frame in ``<prefix>_<channel>_measure_cache.csv`` so
@@ -152,7 +156,8 @@ def features_table(df, mask, pixel_size=1.0, frame_interval=1.0,
 
     # Nuclear morphometry merged from the mask.
     if mask is not None:
-        nm = analysis.nuclear_morphometry(mask)
+        nm = (morphometry.copy() if morphometry is not None
+              else analysis.nuclear_morphometry(mask))
         if not nm.empty:
             nm = nm.rename(columns={"track_id": COL_TRACK, "frame": COL_FRAME})
             out = out.merge(nm, on=[COL_TRACK, COL_FRAME], how="left")
@@ -278,7 +283,7 @@ def _first_last_finite(v):
 
 
 def windows_table(df, mask, window=7, pixel_size=1.0, frame_interval=1.0,
-                  feats=None, time_table=None):
+                  feats=None, time_table=None, morphometry=None):
     """Sliding-window (per-frame) accumulated table, one row per (track, frame).
 
     For every frame the metrics are accumulated over a window of ``window``
@@ -293,7 +298,7 @@ def windows_table(df, mask, window=7, pixel_size=1.0, frame_interval=1.0,
     half = max(1, window // 2)
     feats = feats or _FEATURE_COLS
     base = features_table(df, mask, pixel_size, frame_interval,
-                          time_table=time_table)
+                          time_table=time_table, morphometry=morphometry)
     if base is None or base.empty:
         return pd.DataFrame()
     t_of = None
@@ -361,6 +366,115 @@ def windows_table(df, mask, window=7, pixel_size=1.0, frame_interval=1.0,
 
 
 # ---------------------------------------------------------------------------
+# Per-frame colony summary (one row per frame: population mean/std/median)
+# ---------------------------------------------------------------------------
+_FRAME_SUMMARY_SKIP = {
+    COL_TRACK, COL_FRAME, COL_PARENT, COL_X, COL_Y,
+    "root_id", "tempo_h", "lifetime", "cell_label", "n_nuclei",
+    COL_BORDER, "gap_antes", "interpolated",
+}
+
+
+def frame_summary_table(features: pd.DataFrame,
+                        df: pd.DataFrame | None = None,
+                        time_table: pd.DataFrame | None = None) -> pd.DataFrame:
+    """One row per frame: colony-wide counts and mean/std/median of all numeric features.
+
+    Designed for colony / population analysis where every cell in a frame is
+    aggregated into a single per-frame observation:
+      * ``frame``, ``tempo_h`` (if available), ``fase`` (dominant phase)
+      * ``n_cells``, ``n_at_border``, ``n_divisions`` (counted once per mother)
+      * ``total_area_px``, ``colony_centroid_x``, ``colony_centroid_y``,
+        ``colony_spread_px`` (mean distance of nuclei to the colony centroid)
+      * ``<col>_mean``, ``<col>_std``, ``<col>_median`` for every numeric
+        morphometry, migration, fluorescence, foci, and whole-cell column in
+        ``features``.
+    """
+    if features is None or features.empty or COL_FRAME not in features.columns:
+        return pd.DataFrame()
+
+    f = features.copy()
+    f[COL_FRAME] = pd.to_numeric(f[COL_FRAME], errors="coerce")
+    f = f.dropna(subset=[COL_FRAME])
+    if f.empty:
+        return pd.DataFrame()
+    f[COL_FRAME] = f[COL_FRAME].astype(int)
+
+    # Division events per frame (counted once per mother, earliest daughter birth).
+    div_counts: dict[int, int] = {}
+    src_div = df if (df is not None and not df.empty and COL_PARENT in df.columns) else f
+    if COL_PARENT in src_div.columns and COL_TRACK in src_div.columns:
+        links = src_div[pd.to_numeric(src_div[COL_PARENT], errors="coerce").fillna(-1) > 0]
+        if not links.empty:
+            birth = links.groupby(COL_TRACK)[COL_FRAME].min()
+            mother = links.groupby(COL_TRACK)[COL_PARENT].first().astype(int)
+            div_frames = birth.groupby(mother).min().astype(int)
+            div_counts = {int(fr): int(cnt) for fr, cnt in div_frames.value_counts().items()}
+
+    t_of = None
+    if time_table is not None and not time_table.empty:
+        t_of = dict(zip(time_table["frame"].astype(int),
+                        time_table["tempo_h"].astype(float)))
+
+    # Identify numeric feature columns to aggregate (exclude IDs/coords/booleans).
+    num_cols = []
+    for col in f.columns:
+        if col in _FRAME_SUMMARY_SKIP:
+            continue
+        if pd.api.types.is_bool_dtype(f[col]):
+            continue
+        if pd.api.types.is_numeric_dtype(f[col]):
+            num_cols.append(col)
+
+    rows = []
+    for fr, g in f.groupby(COL_FRAME, sort=True):
+        fr_i = int(fr)
+        rec: dict[str, object] = {COL_FRAME: fr_i}
+        if "tempo_h" in g.columns:
+            tv = pd.to_numeric(g["tempo_h"], errors="coerce").dropna()
+            rec["tempo_h"] = float(tv.iloc[0]) if not tv.empty else np.nan
+        elif t_of is not None:
+            rec["tempo_h"] = float(t_of.get(fr_i, np.nan))
+        if COL_TREATMENT in g.columns:
+            m = g[COL_TREATMENT].dropna().mode()
+            rec[COL_TREATMENT] = str(m.iloc[0]) if not m.empty else ""
+        rec["n_cells"] = int(g[COL_TRACK].nunique()) if COL_TRACK in g.columns else int(len(g))
+        if COL_BORDER in g.columns:
+            rec["n_at_border"] = int(g[COL_BORDER].fillna(False).astype(bool).sum())
+        rec["n_divisions"] = int(div_counts.get(fr_i, 0))
+        if COL_AREA in g.columns:
+            av = pd.to_numeric(g[COL_AREA], errors="coerce").to_numpy(dtype=float)
+            av = av[np.isfinite(av)]
+            rec["total_area_px"] = float(av.sum()) if av.size else np.nan
+        if COL_X in g.columns and COL_Y in g.columns:
+            xs = pd.to_numeric(g[COL_X], errors="coerce").to_numpy(dtype=float)
+            ys = pd.to_numeric(g[COL_Y], errors="coerce").to_numpy(dtype=float)
+            ok = np.isfinite(xs) & np.isfinite(ys)
+            if ok.any():
+                cx, cy = float(xs[ok].mean()), float(ys[ok].mean())
+                rec["colony_centroid_x"] = cx
+                rec["colony_centroid_y"] = cy
+                rec["colony_spread_px"] = float(np.sqrt((xs[ok] - cx) ** 2 + (ys[ok] - cy) ** 2).mean())
+            else:
+                rec["colony_centroid_x"] = np.nan
+                rec["colony_centroid_y"] = np.nan
+                rec["colony_spread_px"] = np.nan
+        for col in num_cols:
+            vals = pd.to_numeric(g[col], errors="coerce").to_numpy(dtype=float)
+            vals = vals[np.isfinite(vals)]
+            if vals.size:
+                rec[f"{col}_mean"] = float(vals.mean())
+                rec[f"{col}_std"] = float(vals.std(ddof=1)) if vals.size > 1 else 0.0
+                rec[f"{col}_median"] = float(np.median(vals))
+            else:
+                rec[f"{col}_mean"] = np.nan
+                rec[f"{col}_std"] = np.nan
+                rec[f"{col}_median"] = np.nan
+        rows.append(rec)
+    return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------
 # Atomic writer
 # ---------------------------------------------------------------------------
 def _atomic_csv(frame, path):
@@ -372,11 +486,20 @@ def _atomic_csv(frame, path):
     return path
 
 
+def _atomic_parquet(frame, path):
+    if frame is None:
+        return None
+    tmp = path + ".tmp"
+    frame.to_parquet(tmp, index=False)
+    os.replace(tmp, path)
+    return path
+
+
 def write_all(work_dir, df, mask, reviewed_roots, validated_cells, base_name,
               window=7, pixel_size=1.0, frame_interval=1.0,
               channels=None, ring_opts=None, extra_tables=None,
               time_table=None, provenance=None, cell_mask=None, cell_links=None,
-              cache=False):
+              cache=False, parquet=False):
     """Write every derived table (full + validated) into ``work_dir/exports``.
 
     Returns a dict of {key: path} for the files written and the count of
@@ -393,16 +516,34 @@ def write_all(work_dir, df, mask, reviewed_roots, validated_cells, base_name,
 
     valid_ids = validated_track_ids(df, reviewed_roots, validated_cells)
 
+    # The nuclear shape measurement is the slowest uncached part of the save;
+    # compute it once (incrementally per frame when cache=True) and share it
+    # between features, windows and summary.
+    morph = None
+    if mask is not None:
+        if cache:
+            from . import readout_cache
+            morph, _ = readout_cache.morphometry_readout(
+                os.path.join(out_dir, f"{base_name}_morphometry_cache.csv"), mask)
+        else:
+            morph = analysis.nuclear_morphometry(mask)
+
     features = features_table(df, mask, pixel_size, frame_interval,
                               channels=channels, ring_opts=ring_opts,
                               extra_tables=extra_tables, time_table=time_table,
                               cell_mask=cell_mask, cell_links=cell_links,
                               cache_prefix=(os.path.join(out_dir, base_name)
-                                            if cache else None))
+                                            if cache else None),
+                              morphometry=morph)
     windows = windows_table(df, mask, window, pixel_size, frame_interval,
-                            time_table=time_table)
+                            time_table=time_table, morphometry=morph)
     summary = analysis.compute_track_summary(df, mask, pixel_size, frame_interval,
-                                             time_table=time_table)
+                                             time_table=time_table,
+                                             morphometry=morph)
+    frame_summary = frame_summary_table(features, df=df, time_table=time_table)
+    features_val = subset_tracks(features, valid_ids)
+    frame_summary_val = frame_summary_table(features_val, df=subset_tracks(df, valid_ids),
+                                            time_table=time_table)
     validated_main = subset_tracks(df, valid_ids)
 
     def p(name):
@@ -411,14 +552,24 @@ def write_all(work_dir, df, mask, reviewed_roots, validated_cells, base_name,
     written = {}
     written["validated_cells"] = _atomic_csv(validated_main, p("validated_cells"))
     written["features"] = _atomic_csv(features, p("features"))
-    written["features_validated"] = _atomic_csv(
-        subset_tracks(features, valid_ids), p("features_validated"))
+    written["features_validated"] = _atomic_csv(features_val, p("features_validated"))
     written["windows"] = _atomic_csv(windows, p("windows"))
     written["windows_validated"] = _atomic_csv(
         subset_tracks(windows, valid_ids), p("windows_validated"))
     written["summary"] = _atomic_csv(summary, p("summary"))
     written["summary_validated"] = _atomic_csv(
         subset_tracks(summary, valid_ids), p("summary_validated"))
+    written["frame_summary"] = _atomic_csv(frame_summary, p("frame_summary"))
+    written["frame_summary_validated"] = _atomic_csv(
+        frame_summary_val, p("frame_summary_validated"))
+
+    if parquet:
+        def pq(name):
+            return os.path.join(out_dir, f"{base_name}_{name}.parquet")
+        written["features_parquet"] = _atomic_parquet(features, pq("features"))
+        written["windows_parquet"] = _atomic_parquet(windows, pq("windows"))
+        written["summary_parquet"] = _atomic_parquet(summary, pq("summary"))
+        written["frame_summary_parquet"] = _atomic_parquet(frame_summary, pq("frame_summary"))
 
     if channels and features is not None and not features.empty:
         chan_cols = [c for c in features.columns

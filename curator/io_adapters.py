@@ -127,6 +127,180 @@ def adapt_ctc(track_txt_path: str) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def export_ctc(df: pd.DataFrame, out_dir: str,
+               mask: np.ndarray | None = None,
+               write_masks: bool = True) -> dict:
+    """Export curated tracking data in Cell Tracking Challenge (CTC) format.
+
+    Writes ``res_track.txt`` (one line ``L B E P`` per non-quarantined track,
+    sorted by label) and, when ``mask`` is provided and ``write_masks`` is True,
+    per-frame 2-D TIFFs ``mask000.tif``, ``mask001.tif``, ... with quarantined
+    labels zeroed out.
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    d = df.dropna(subset=[COL_TRACK, COL_FRAME]).copy()
+    d[COL_TRACK] = d[COL_TRACK].astype(int)
+    d[COL_FRAME] = d[COL_FRAME].astype(int)
+    d = d[(d[COL_TRACK] > 0) & (~d[COL_TRACK].map(config.is_quarantined_id))]
+    present = set(d[COL_TRACK].unique().tolist())
+
+    lines = []
+    for tid, g in d.groupby(COL_TRACK):
+        begin = int(g[COL_FRAME].min())
+        end = int(g[COL_FRAME].max())
+        parent = 0
+        if COL_PARENT in g.columns:
+            ps = g.loc[g[COL_PARENT] > 0, COL_PARENT]
+            if not ps.empty and int(ps.iloc[0]) in present:
+                parent = int(ps.iloc[0])
+        lines.append(f"{int(tid)} {begin} {end} {parent}")
+
+    txt_path = os.path.join(out_dir, "res_track.txt")
+    tmp = txt_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + ("\n" if lines else ""))
+    os.replace(tmp, txt_path)
+
+    n_masks = 0
+    if mask is not None and write_masks:
+        T = mask.shape[0]
+        width = max(3, len(str(max(T - 1, 0))))
+        max_id = max(present) if present else 0
+        out_dtype = np.uint16 if max_id < 65535 else np.uint32
+        for f in range(T):
+            plane = np.asarray(mask[f])
+            clean = np.where((plane > 0) & (plane < config.NORMAL_ID_MAX),
+                             plane, 0).astype(out_dtype)
+            tifffile.imwrite(os.path.join(out_dir, f"mask{f:0{width}d}.tif"), clean)
+            n_masks += 1
+    return {"res_track": txt_path, "n_tracks": len(lines), "n_masks": n_masks}
+
+
+def _zarr_write_array(group, name: str, data: np.ndarray) -> None:
+    """Write a numpy array into a Zarr group (compatible with zarr v2 and v3)."""
+    arr = np.asarray(data)
+    if hasattr(group, "create_array"):
+        # zarr >= 3 (create_array accepts shape/dtype or data directly in >=3.0.4)
+        try:
+            group.create_array(name, data=arr, overwrite=True)
+            return
+        except TypeError:
+            za = group.create_array(name, shape=arr.shape, dtype=arr.dtype, overwrite=True)
+            za[...] = arr
+            return
+    group.array(name, arr, overwrite=True)
+
+
+def export_geff(df: pd.DataFrame, out_zarr_path: str) -> dict:
+    """Export curated tracking graph in GEFF (Graph Exchange File Format) Zarr layout.
+
+    Creates a directed graph Zarr store with:
+      * root attrs ``geff`` metadata (axes t/y/x, directed=True, track_node_props)
+      * ``nodes/ids`` (int64) and ``nodes/props/{t, y, x, track_id, parent_id}``
+      * ``edges/ids`` (E x 2 int64): consecutive frame links within each track
+        plus mother(last frame) -> daughter(first frame) division edges.
+    """
+    try:
+        import zarr
+    except ImportError as exc:
+        raise ImportError(
+            "GEFF export requires 'zarr'. Install with: pip install zarr"
+        ) from exc
+
+    d = df.dropna(subset=[COL_TRACK, COL_FRAME, COL_X, COL_Y]).copy()
+    d[COL_TRACK] = d[COL_TRACK].astype(int)
+    d[COL_FRAME] = d[COL_FRAME].astype(int)
+    d = d[(d[COL_TRACK] > 0) & (~d[COL_TRACK].map(config.is_quarantined_id))]
+    d = d.sort_values([COL_TRACK, COL_FRAME]).reset_index(drop=True)
+
+    n_nodes = len(d)
+    node_ids = np.arange(n_nodes, dtype=np.int64)
+    t_arr = d[COL_FRAME].to_numpy(dtype=np.int64)
+    y_arr = d[COL_Y].to_numpy(dtype=np.float64)
+    x_arr = d[COL_X].to_numpy(dtype=np.float64)
+    tid_arr = d[COL_TRACK].to_numpy(dtype=np.int64)
+    if COL_PARENT in d.columns:
+        par_arr = pd.to_numeric(d[COL_PARENT], errors="coerce").fillna(-1).astype(np.int64).to_numpy()
+    else:
+        par_arr = np.full(n_nodes, -1, dtype=np.int64)
+
+    edges = []
+    first_node_of: dict[int, int] = {}
+    last_node_of: dict[int, int] = {}
+    parent_of_track: dict[int, int] = {}
+
+    for tid, g in d.groupby(COL_TRACK, sort=False):
+        idxs = g.index.to_numpy(dtype=np.int64)
+        first_node_of[int(tid)] = int(idxs[0])
+        last_node_of[int(tid)] = int(idxs[-1])
+        for a, b in zip(idxs[:-1], idxs[1:]):
+            edges.append((int(a), int(b)))
+        if COL_PARENT in g.columns:
+            ps = g.loc[g[COL_PARENT] > 0, COL_PARENT]
+            if not ps.empty:
+                parent_of_track[int(tid)] = int(ps.iloc[0])
+
+    for child, mother in parent_of_track.items():
+        if mother in last_node_of and child in first_node_of and mother != child:
+            edges.append((last_node_of[mother], first_node_of[child]))
+
+    edge_arr = (np.asarray(edges, dtype=np.int64).reshape(-1, 2)
+                if edges else np.empty((0, 2), dtype=np.int64))
+
+    root = zarr.open_group(out_zarr_path, mode="w")
+    root.attrs["geff"] = {
+        "geff_version": "0.5.0",
+        "directed": True,
+        "axes": [
+            {"name": "t", "type": "time"},
+            {"name": "y", "type": "space"},
+            {"name": "x", "type": "space"},
+        ],
+        "track_node_props": {"lineage": "track_id"},
+        "node_props_metadata": {
+            k: {"identifier": k}
+            for k in ("t", "y", "x", "track_id", "parent_id")
+        },
+        "edge_props_metadata": {},
+    }
+    nodes_grp = root.create_group("nodes")
+    _zarr_write_array(nodes_grp, "ids", node_ids)
+    nprops = nodes_grp.create_group("props")
+    _zarr_write_array(nprops, "t", t_arr)
+    _zarr_write_array(nprops, "y", y_arr)
+    _zarr_write_array(nprops, "x", x_arr)
+    _zarr_write_array(nprops, "track_id", tid_arr)
+    _zarr_write_array(nprops, "parent_id", par_arr)
+
+    edges_grp = root.create_group("edges")
+    _zarr_write_array(edges_grp, "ids", edge_arr)
+
+    return {
+        "path": out_zarr_path,
+        "n_nodes": int(n_nodes),
+        "n_edges": int(edge_arr.shape[0]),
+        "n_tracks": int(len(first_node_of)),
+    }
+
+
+def load_geff(zarr_path: str) -> tuple[pd.DataFrame, np.ndarray, dict]:
+    """Read a GEFF Zarr store back into ``(df_internal_schema, edges, geff_meta)``."""
+    import zarr
+    root = zarr.open_group(zarr_path, mode="r")
+    meta = dict(root.attrs.get("geff", {}))
+    nprops = root["nodes"]["props"]
+    df = pd.DataFrame({
+        COL_TRACK: np.asarray(nprops["track_id"][:]).astype(int),
+        COL_FRAME: np.asarray(nprops["t"][:]).astype(int),
+        COL_Y: np.asarray(nprops["y"][:]).astype(float),
+        COL_X: np.asarray(nprops["x"][:]).astype(float),
+        COL_PARENT: np.asarray(nprops["parent_id"][:]).astype(int)
+        if "parent_id" in nprops else -1,
+    })
+    edges = np.asarray(root["edges"]["ids"][:], dtype=np.int64)
+    return df, edges, meta
+
+
 def load_table_any(csv_path: str, column_map: dict | None = None) -> pd.DataFrame:
     """Load a tracking table from any supported format onto the internal schema.
 
@@ -159,31 +333,39 @@ def looks_like_frame_folder(folder):
     return os.path.isdir(folder) and len(tif_files_in_folder(folder)) > 1
 
 
-def build_stack_from_folder(frame_folder, stack_path):
-    return build_stack_from_files(tif_files_in_folder(frame_folder), stack_path)
+def build_stack_from_folder(frame_folder, stack_path, lazy=False):
+    return build_stack_from_files(tif_files_in_folder(frame_folder), stack_path, lazy=lazy)
 
 
-def build_stack_from_files(paths, stack_path):
-    """Stack the given frame files, recording which ones went in.
+def build_stack_from_files(paths, stack_path, lazy=False):
+    """Stack the given frame files in streaming mode, recording which ones went in.
+
+    Streams frames one at a time via ``tifffile.TiffWriter`` so peak RAM during
+    stacking is 1 frame instead of 2x the full movie. Writes contiguous pages
+    so the resulting TIFF can be memory-mapped later via ``data_io.lazy_imread``.
 
     A ``<stack>.frames.txt`` sidecar lists the source filenames in stack order.
-    Once frames become a stack their names are gone, and with them the only
-    record of WHICH frames these are -- which matters as soon as a channel has
-    more frames on disk than the segmentation was run on (frames dropped for
-    focus, an interrupted acquisition). The sidecar is what lets a later channel
-    be matched to this stack by name instead of by position.
     """
     paths = list(paths)
-    frames = [tifffile.imread(p) for p in paths]
-    stack = np.stack(frames, axis=0)
-    tifffile.imwrite(stack_path, stack)
+    if not paths:
+        raise ValueError("No frame files supplied to build_stack_from_files.")
+    first = tifffile.imread(paths[0])
+    total_bytes = len(paths) * first.nbytes
+    use_bigtiff = total_bytes >= 3_500_000_000
+    with tifffile.TiffWriter(stack_path, bigtiff=use_bigtiff) as tw:
+        tw.write(first, contiguous=True)
+        for p in paths[1:]:
+            tw.write(tifffile.imread(p), contiguous=True)
     try:
         with open(stack_path + ".frames.txt", "w", encoding="utf-8") as fh:
             fh.write("\n".join(os.path.basename(p) for p in paths))
     except OSError:
         pass                      # provenance is a bonus, never a blocker
-    print(f"Built stack from {len(frames)} frames -> {stack_path}")
-    return stack
+    print(f"Built stack from {len(paths)} frames -> {stack_path}")
+    if lazy:
+        from . import data_io
+        return data_io.lazy_imread(stack_path, prefer_memmap=True)
+    return tifffile.imread(stack_path)
 
 
 def stack_frame_names(stack_path):

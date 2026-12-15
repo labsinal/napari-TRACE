@@ -240,7 +240,11 @@ def detect_anomalies(df: pd.DataFrame, thresholds: Thresholds,
             rep.gaps.append(int(tid))
         if len(frames) > 1:
             dist = np.sqrt(np.diff(x) ** 2 + np.diff(y) ** 2)
-            if np.any(dist > thresholds.max_jump_px):
+            # max_jump_px is per frame: a step across a hole of k frames may
+            # cover k times that distance (the hole itself is a "gap"). Tracks
+            # without holes are judged exactly as before.
+            dt = np.maximum(np.diff(frames), 1.0)
+            if np.any(dist > thresholds.max_jump_px * dt):
                 rep.jumps.append(int(tid))
 
         if include_outcome_checks:
@@ -466,8 +470,11 @@ def detect_identity_swaps(df: pd.DataFrame, thresholds: Thresholds) -> pd.DataFr
 # Per-track summary (used by the statistics panel)
 # ---------------------------------------------------------------------------
 def compute_track_summary(df, mask, pixel_size=1.0, frame_interval=1.0,
-                          time_table=None):
+                          time_table=None, morphometry=None):
     """One row per track: lifetime, motility, area and outcome metrics.
+
+    ``morphometry``: an already computed ``nuclear_morphometry(mask)`` table, to
+    skip measuring the mask again (see exports.write_all).
 
     Time is in ``frame_interval`` units, unless a ``time_table`` (see
     :mod:`curator.timeaxis`) is given: then lifetime, mean_speed and the
@@ -560,7 +567,7 @@ def compute_track_summary(df, mask, pixel_size=1.0, frame_interval=1.0,
 
     # Mean nuclear morphometry (NII and its components) per track, from the mask.
     if mask is not None and not summary.empty:
-        nm = nuclear_morphometry(mask)
+        nm = morphometry if morphometry is not None else nuclear_morphometry(mask)
         if not nm.empty:
             means = (nm.groupby("track_id")[MORPHOMETRY_COLS].mean()
                      .rename(columns={c: f"mean_{c}" for c in MORPHOMETRY_COLS}))

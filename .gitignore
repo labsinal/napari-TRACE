@@ -36,3 +36,7 @@ dados/
 # Understand Anything (ferramenta de análise local, nunca versionar)
 .ua/
 .understand-anything/
+
+# Autosave / temp de testes locais
+.curator_autosave/
+.pytest_tmp/

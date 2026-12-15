@@ -43,8 +43,8 @@ from .config import (
     MAX_ID_LABELS, MAX_TRACK_VERTICES, SHORT_TAIL_LENGTH,
     Thresholds,
 )
-from . import analysis, lineage, stats, curation_ops as ops, treatment as treat
-from . import fluorescence
+from . import analysis, biostats, lineage, stats, curation_ops as ops, treatment as treat
+from . import autosave, fluorescence, io_adapters, ui_dialogs, ui_sections, ui_widgets, workers
 from . import readout_cache as rc
 from . import cells as cells_mod
 from . import exports
@@ -146,6 +146,43 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     _CELL_XRAY = LAYER_CELL + "_focus"
     cell_focus = {"hid": False}
 
+    class _LazyXRayArray:
+        """Per-frame lazy mask view showing only ``keep_ids`` (avoids 3-D uint32 copies).
+
+        Slices on demand when napari displays a single frame ``t`` (~1 plane in
+        RAM instead of a full 3-D uint32 duplicate), and supports ``np.asarray`` /
+        ``np.unique`` cleanly for inspection and tests.
+        """
+
+        def __init__(self, arr, keep_ids):
+            self._arr = arr
+            self._keep = np.asarray(sorted({int(i) for i in keep_ids}), dtype=arr.dtype)
+            self.shape = arr.shape
+            self.ndim = arr.ndim
+            self.dtype = arr.dtype
+            self.size = arr.size
+
+        def __len__(self):
+            return len(self._arr)
+
+        def __getitem__(self, key):
+            sub = np.asarray(self._arr[key])
+            if self._keep.size == 0:
+                return np.zeros_like(sub)
+            return np.where(np.isin(sub, self._keep), sub, np.asarray(0, dtype=self.dtype))
+
+        def __array__(self, dtype=None, copy=None):
+            out = np.empty(self.shape, dtype=dtype or self.dtype)
+            for f in range(self.shape[0]):
+                out[f] = self[f]
+            return out
+
+    def _lazy_xray(arr, keep_ids):
+        if getattr(arr, "ndim", 0) == 3:
+            return _LazyXRayArray(arr, keep_ids)
+        keep = np.asarray(sorted({int(i) for i in keep_ids}), dtype=arr.dtype)
+        return np.where(np.isin(arr, keep), arr, 0)
+
     def _cell_focus(ids=None):
         """Mirror the nucleus focus on the whole-cell layer. After pairing a
         cell carries its nucleus' track_id, so the same IDs select it.
@@ -165,7 +202,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         if L.show_selected_label:
             L.selected_label = int(ids[0])
         if many:
-            xray = np.where(np.isin(L.data, list(ids)), L.data, 0)
+            xray = _lazy_xray(L.data, ids)
             if _CELL_XRAY in viewer.layers:
                 viewer.layers[_CELL_XRAY].data = xray
                 viewer.layers[_CELL_XRAY].visible = True
@@ -227,9 +264,10 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         # ponytail: relinks the whole movie on every edit (~6 s for 150 frames of
         # 1024x1024, 200 cells); relink only the edited frames if that lags.
         new, links, orphans, maps = cells_mod.link_cells(
-            state.mask, data, mf, cells_mod.manual_links(state.df))
+            state.mask, data, mf, cells_mod.manual_links(state.df), in_place=True)
         state.df = cells_mod.apply_links(state.df, links)
-        data[...] = new
+        if new is not data:
+            data[...] = new
         L.refresh()
 
         def _undo():
@@ -452,7 +490,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             fam_ids = [int(t) for t in fam]
             labels_layer.show_selected_label = False
             labels_layer.visible = False
-            xray = np.where(np.isin(labels_layer.data, fam_ids), labels_layer.data, 0)
+            xray = _lazy_xray(labels_layer.data, fam_ids)
             if LAYER_XRAY in viewer.layers:
                 viewer.layers[LAYER_XRAY].data = xray
                 viewer.layers[LAYER_XRAY].visible = True
@@ -478,7 +516,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                            [COL_TRACK].dropna().astype(int).unique())
                 dv = dv[dv[COL_TRACK].isin(ids)]
                 labels_layer.visible = False
-                xray = np.where(np.isin(labels_layer.data, ids), labels_layer.data, 0)
+                xray = _lazy_xray(labels_layer.data, ids)
                 if LAYER_XRAY in viewer.layers:
                     viewer.layers[LAYER_XRAY].data = xray
                     viewer.layers[LAYER_XRAY].visible = True
@@ -621,11 +659,15 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     # would not be on the timeline.
     from napari.utils.key_bindings import bind_key as _bind_key
     undo_order = []
+    redo_order = []
+    dirty = {"flag": False}
     _snapshot = state.save_state
 
     def _save_state_on_timeline(*a, **k):
         _snapshot(*a, **k)
         undo_order.append(state)
+        redo_order.clear()
+        dirty["flag"] = True
     state.save_state = _save_state_on_timeline
 
     def do_undo(*_):
@@ -634,25 +676,55 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             if who is state:
                 if state.can_undo():          # older snapshots may have been capped
                     label = state.undo()
+                    redo_order.append(state)
+                    dirty["flag"] = True
                     update_visuals()
                     return show_info(f"Undone: {label} (Ctrl+Z).")
             else:
                 who.undo()
+                if hasattr(who, "redo"):
+                    redo_order.append(who)
+                else:
+                    redo_order.clear()
+                dirty["flag"] = True
                 what = getattr(who, "undo_label", None) or f"brush edit on '{who.name}'"
                 return show_info(f"Undone: {what} (Ctrl+Z).")
         show_info("Nothing to undo.")
 
-    def _no_redo(*_):
-        show_info("Redo is off on mask layers; repaint instead.")
+    def do_redo(*_):
+        while redo_order:
+            who = redo_order.pop()
+            if who is state:
+                if state.can_redo():
+                    label = state.redo()
+                    undo_order.append(state)
+                    dirty["flag"] = True
+                    update_visuals()
+                    return show_info(f"Redone: {label} (Ctrl+Y).")
+            elif hasattr(who, "redo"):
+                who.redo()
+                undo_order.append(who)
+                dirty["flag"] = True
+                what = getattr(who, "undo_label", None) or f"brush edit on '{who.name}'"
+                return show_info(f"Redone: {what} (Ctrl+Y).")
+        show_info("Nothing to redo.")
+
+    def _on_paint(L):
+        undo_order.append(L)
+        redo_order.clear()
+        dirty["flag"] = True
 
     def _put_on_timeline(L):
-        L.events.paint.connect(lambda e, L=L: undo_order.append(L))
+        L.events.paint.connect(lambda e, L=L: _on_paint(L))
         _bind_key(L.keymap, "Control-Z", do_undo, overwrite=True)
-        _bind_key(L.keymap, "Control-Shift-Z", _no_redo, overwrite=True)
+        _bind_key(L.keymap, "Control-Y", do_redo, overwrite=True)
+        _bind_key(L.keymap, "Control-Shift-Z", do_redo, overwrite=True)
 
     def _reset_timeline():
         """After a save/reload the arrays are new: old brush atoms are stale."""
         undo_order.clear()
+        redo_order.clear()
+        dirty["flag"] = False
         for L in (labels_layer, cell_mask["layer"]):
             if L is not None:
                 L._reset_history()   # ponytail: private napari API (0.5.6)
@@ -664,6 +736,34 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     @viewer.bind_key("Control-Z")
     def _undo_key(viewer):
         do_undo()
+
+    @viewer.bind_key("Control-Y")
+    def _redo_key(viewer):
+        do_redo()
+
+    # Periodic crash-recovery autosave (writes only when dirty, never touches
+    # original files, cleared automatically on SAVE ALL).
+    try:
+        from qtpy.QtCore import QTimer as _QTimer
+        _autosave_timer = _QTimer()
+        _autosave_timer.setInterval(120_000)
+
+        def _autosave_tick():
+            if dirty["flag"] and work_dir:
+                try:
+                    autosave.write_autosave(work_dir, state.df, csv_path)
+                    dirty["flag"] = False
+                except Exception:
+                    pass
+
+        _autosave_timer.timeout.connect(_autosave_tick)
+        _autosave_timer.start()
+        try:
+            viewer.window._qt_window.destroyed.connect(_autosave_timer.stop)
+        except Exception:
+            pass
+    except Exception:
+        _autosave_timer = None
 
     @viewer.mouse_drag_callbacks.append
     def on_click(viewer, event):
@@ -703,8 +803,21 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     btn_lineage_reviewed = PushButton(text="Mark this lineage as reviewed")
     btn_next_unreviewed = PushButton(text="Jump to next unreviewed lineage  [.]")
     btn_skip_single = PushButton(text="Jump to next cell without lineage  [,]")
+    btn_next_anomaly = PushButton(text="Jump to next anomaly  [a]")
     btn_shuffle = PushButton(text="Shuffle colors")
     btn_undo = PushButton(text="Undo  [Ctrl+Z]")
+    btn_redo = PushButton(text="Redo  [Ctrl+Y]")
+    cell_summary_card = ui_widgets.build_cell_summary_label()
+
+    def _refresh_cell_card(*_):
+        try:
+            cell_summary_card.setText(
+                ui_widgets.format_cell_summary(state.df, id_a_input.value, thresholds))
+        except Exception:
+            pass
+
+    id_a_input.changed.connect(_refresh_cell_card)
+    action_hooks.append(lambda *_: _refresh_cell_card())
     lbl_curation = Label(value="--- BASIC CURATION ---")
     btn_merge = PushButton(text="Merge [A] into [B]  [g]")
     btn_swap_future = PushButton(text="Swap / cut (from here onward)  [s]")
@@ -743,6 +856,8 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     btn_morph = PushButton(text="Detect segmentation errors")
     btn_export_cell = PushButton(text="Export cell [A] video")
     btn_export_video = PushButton(text="Export presentation")
+    btn_export_ctc = PushButton(text="Export CTC format...")
+    btn_export_geff = PushButton(text="Export GEFF (.zarr)...")
     btn_save = PushButton(text="SAVE ALL  [Ctrl+S]")
     save_backup_cb = CheckBox(text="Keep a backup of the previous files on save", value=True)
 
@@ -1032,9 +1147,24 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                   f"{len(pending)} pending.")
 
     # ---- basic curation ----
+    def _next_anomaly():
+        hit = ui_widgets.next_anomaly_target(state.df, thresholds, id_a_input.value)
+        if hit is None:
+            return show_info("No anomalies detected.")
+        tid, f0, reason = hit
+        jump_to(f0, tid)
+        _refresh_cell_card()
+        show_info(f"Next anomaly: cell {tid} ({reason}, frame {f0}).")
+
+    btn_next_anomaly.clicked.connect(_next_anomaly)
+
     @btn_undo.clicked.connect
     def _u():
-        do_undo(); clear_inputs()
+        do_undo(); clear_inputs(); _refresh_cell_card()
+
+    @btn_redo.clicked.connect
+    def _r():
+        do_redo(); clear_inputs(); _refresh_cell_card()
 
     @btn_shuffle.clicked.connect
     def _shuffle():
@@ -1075,7 +1205,13 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         finish(ops.sync_masks(state, range(state.mask.shape[0]), treatment_config), "sync_all")
 
     @btn_harmonize.clicked.connect
-    def _harm(): finish(ops.harmonize(state, treatment_config), "harmonize")
+    def _harm():
+        workers.run_in_background(
+            ops.harmonize, state, treatment_config,
+            title="Harmonizing masks and tracking table...",
+            on_done=lambda res: finish(res, "harmonize"),
+            on_error=lambda exc: show_error(f"Harmonize failed: {exc}"),
+        )
 
     @btn_delete.clicked.connect
     def _del():
@@ -1096,11 +1232,16 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
 
     @btn_autotrack.clicked.connect
     def _autotrack():
-        if id_a_input.value == 0:
+        tid = int(id_a_input.value or 0)
+        if tid == 0:
             return show_error("Select ID [A].")
-        show_info(f"Auto-tracking with conflict resolution for ID {id_a_input.value}...")
-        finish(ops.autotrack(state, id_a_input.value, treatment_config),
-               "autotrack", [id_a_input.value])
+        show_info(f"Auto-tracking with conflict resolution for ID {tid}...")
+        workers.run_in_background(
+            ops.autotrack, state, tid, treatment_config,
+            title=f"Auto-tracking cell {tid}...",
+            on_done=lambda res: finish(res, "autotrack", [tid]),
+            on_error=lambda exc: show_error(f"Auto-track failed: {exc}"),
+        )
 
     # ---- diagnostics ----
     # Keep references to open dialogs so they are not garbage-collected
@@ -1261,19 +1402,18 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             return
         show_info(f"Recording cell {a}...")
         window = 50
-        frames = []
-        for _, row in cell.iterrows():
-            f = int(row[COL_FRAME]); cx, cy = int(row[COL_X]), int(row[COL_Y])
-            img = images[f]; mask = state.mask[f]
-            y1, y2 = max(0, cy - window), min(img.shape[0], cy + window)
-            x1, x2 = max(0, cx - window), min(img.shape[1], cx + window)
-            ci = img[y1:y2, x1:x2]; cm_ = mask[y1:y2, x1:x2]
-            lo, hi = ci.min(), ci.max()
-            norm = ((ci - lo) / (hi - lo) * 255).astype(np.uint8) if hi > lo else np.zeros_like(ci, np.uint8)
-            rgb = np.stack([norm, norm, norm], axis=-1)
-            rgb[cm_ == a] = [0, 255, 255]
-            frames.append(rgb)
-        imageio.mimsave(path, frames, fps=10)
+        with imageio.get_writer(path, fps=10) as writer:
+            for _, row in cell.iterrows():
+                f = int(row[COL_FRAME]); cx, cy = int(row[COL_X]), int(row[COL_Y])
+                img = images[f]; mask = state.mask[f]
+                y1, y2 = max(0, cy - window), min(img.shape[0], cy + window)
+                x1, x2 = max(0, cx - window), min(img.shape[1], cx + window)
+                ci = img[y1:y2, x1:x2]; cm_ = mask[y1:y2, x1:x2]
+                lo, hi = ci.min(), ci.max()
+                norm = ((ci - lo) / (hi - lo) * 255).astype(np.uint8) if hi > lo else np.zeros_like(ci, np.uint8)
+                rgb = np.stack([norm, norm, norm], axis=-1)
+                rgb[cm_ == a] = [0, 255, 255]
+                writer.append_data(rgb)
         show_info(f"Video saved: {path}")
 
     @btn_export_video.clicked.connect
@@ -1287,14 +1427,44 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         if not path:
             return
         show_info("Recording canvas; do not touch the mouse...")
-        frames = []
         original = viewer.dims.current_step
-        for f in range(images.shape[0]):
-            viewer.dims.current_step = (f, 0, 0)
-            frames.append(viewer.screenshot(canvas_only=True, flash=False))
-        viewer.dims.current_step = original
-        imageio.mimsave(path, frames, fps=10)
+        try:
+            with imageio.get_writer(path, fps=10) as writer:
+                for f in range(images.shape[0]):
+                    viewer.dims.current_step = (f, 0, 0)
+                    writer.append_data(viewer.screenshot(canvas_only=True, flash=False))
+        finally:
+            viewer.dims.current_step = original
         show_info("Presentation exported.")
+
+    @btn_export_ctc.clicked.connect
+    def _exp_ctc():
+        out_dir = QFileDialog.getExistingDirectory(
+            None, "Select folder for Cell Tracking Challenge (CTC) export", work_dir)
+        if not out_dir:
+            return
+        try:
+            res = io_adapters.export_ctc(state.df, out_dir, mask=state.mask)
+            audit.record("export_ctc", detail=f"{res['n_tracks']} tracks -> {out_dir}")
+            show_info(f"CTC exported: {res['n_tracks']} tracks, {res['n_masks']} masks -> {out_dir}")
+        except Exception as exc:
+            show_error(f"CTC export failed: {exc}")
+
+    @btn_export_geff.clicked.connect
+    def _exp_geff():
+        out_dir = QFileDialog.getExistingDirectory(
+            None, "Select destination folder for GEFF (.zarr) export", work_dir)
+        if not out_dir:
+            return
+        base = os.path.splitext(os.path.basename(csv_path))[0]
+        dest = os.path.join(out_dir, f"{base}_geff.zarr")
+        try:
+            res = io_adapters.export_geff(state.df, dest)
+            audit.record("export_geff",
+                         detail=f"{res['n_nodes']} nodes, {res['n_edges']} edges -> {dest}")
+            show_info(f"GEFF exported: {res['n_nodes']} nodes, {res['n_edges']} edges -> {dest}")
+        except Exception as exc:
+            show_error(f"GEFF export failed: {exc}")
 
     # ---- save (backup + unified anomaly filter) ----
     @btn_save.clicked.connect
@@ -1423,6 +1593,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         labels_layer.data = state.mask
         state.clear_history()
         _reset_timeline()
+        autosave.clear_autosave(work_dir)
         update_visuals()
         viewer.dims.current_step = current
         show_info(f"Saved. Backup at: {bdir}" if bdir else "Saved (no backup).")
@@ -1567,13 +1738,13 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             if os.path.isdir(path):
                 saved_file = base + "_stack.tif"
                 dest = os.path.join(work_dir, saved_file)
-                arr = io_adapters.build_stack_from_folder(path, dest)
+                arr = io_adapters.build_stack_from_folder(path, dest, lazy=True)
             else:
                 saved_file = os.path.basename(path)
                 dest = os.path.join(work_dir, saved_file)
                 if os.path.abspath(path) != os.path.abspath(dest):
                     shutil.copy2(path, dest)
-                arr = tifffile.imread(dest)
+                arr = _dio.lazy_imread(dest)
         except Exception as exc:
             return show_error(f"Could not load channel: {exc}")
 
@@ -1968,11 +2139,12 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                             f"mask was built on have no file in this folder "
                             f"(e.g. {missing[0]}). Wrong folder, or a different "
                             f"naming convention.")
-                    arr = io_adapters.build_stack_from_files(chosen, dest)
+                    arr = io_adapters.build_stack_from_files(chosen, dest, lazy=True)
                     picked_note = (f"\nMatched by filename against {ref_from}: "
                                    f"kept {len(chosen)} of {len(files)} frames.")
             else:
-                arr = tifffile.imread(path)
+                from . import data_io as _dio_raw
+                arr = _dio_raw.lazy_imread(path)
         except Exception as exc:
             return show_error(f"Could not read the raw source: {exc}")
 
@@ -2111,6 +2283,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
 
     btn_erk = PushButton(text="Compute C/N ratio")
     btn_53bp1 = PushButton(text="Measure nuclear texture")
+    btn_foci = PushButton(text="Count nuclear foci (LoG)")
 
     # ---- fluorescence readouts, cached per frame next to their CSV in exports/
     # (readout_cache): a click or a save recomputes only the frames whose masks,
@@ -2231,11 +2404,21 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         if stack is None:
             return show_error("Pick a valid Cytoplasm channel.")
         show_info(_measure_note(name))
-        keep, n = _run_readout("cn", _readout_params(name), stack)
-        if keep is None or keep.empty:
-            return show_error("No cells measured.")
-        show_info(_readout_note("C/N ratio", name, keep, n))
-        _open_readout_plot("cn", f"{name}_cn_ratio")
+        params = _readout_params(name)
+
+        def _done(res):
+            keep, n = res
+            if keep is None or keep.empty:
+                return show_error("No cells measured.")
+            show_info(_readout_note("C/N ratio", name, keep, n))
+            _open_readout_plot("cn", f"{name}_cn_ratio")
+
+        workers.run_in_background(
+            _run_readout, "cn", params, stack,
+            title=f"Computing C/N ratio on '{name}'...",
+            on_done=_done,
+            on_error=lambda exc: show_error(f"C/N ratio failed: {exc}"),
+        )
     btn_erk.clicked.connect(_erk_ktr)
 
     def _dsb_53bp1():
@@ -2244,12 +2427,49 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         if stack is None:
             return show_error("Pick a valid Nucleus channel.")
         show_info(_measure_note(name))
-        merged, n = _run_readout("texture", _readout_params(name), stack)
-        if merged is None or merged.empty:
-            return show_error("No cells measured.")
-        show_info(_readout_note("Nuclear texture", name, merged, n))
-        _open_readout_plot("texture", f"{name}_nuc_median")
+        params = _readout_params(name)
+
+        def _done(res):
+            merged, n = res
+            if merged is None or merged.empty:
+                return show_error("No cells measured.")
+            show_info(_readout_note("Nuclear texture", name, merged, n))
+            _open_readout_plot("texture", f"{name}_nuc_median")
+
+        workers.run_in_background(
+            _run_readout, "texture", params, stack,
+            title=f"Measuring nuclear texture on '{name}'...",
+            on_done=_done,
+            on_error=lambda exc: show_error(f"Nuclear texture failed: {exc}"),
+        )
     btn_53bp1.clicked.connect(_dsb_53bp1)
+
+    def _count_foci():
+        name = nuc_channel.value
+        stack = _quant_stack_by_name(name)
+        if stack is None:
+            return show_error("Pick a valid Nucleus channel.")
+        show_info(_measure_note(name))
+        bg_mode = _background_mode_from_choice(bg_roi_layer.value)
+
+        def _done(tbl):
+            if tbl is None or tbl.empty:
+                return show_error("No cells measured.")
+            out_dir, base = _exports_dir_and_base()
+            path = os.path.join(out_dir, f"{base}_{name}_foci.csv")
+            tbl.to_csv(path, index=False)
+            _set_readout(path, tbl)
+            show_info(f"Counted nuclear foci on '{name}' ({tbl['track_id'].nunique()} cells); "
+                      f"saved to {os.path.basename(path)} and added to next export.")
+
+        workers.run_in_background(
+            biostats.count_nuclear_foci, stack, state.mask,
+            channel_name=name, background_mode=bg_mode,
+            title=f"Counting nuclear foci on '{name}'...",
+            on_done=_done,
+            on_error=lambda exc: show_error(f"Foci counting failed: {exc}"),
+        )
+    btn_foci.clicked.connect(_count_foci)
 
     def _refresh_readouts():
         """Bring every readout of the session up to date (changed frames only)."""
@@ -2313,6 +2533,28 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     btn_stats_division = PushButton(text="Division events over time")
     btn_stats_msd = PushButton(text="Mean squared displacement (MSD)")
     btn_stats_export = PushButton(text="Export per-track summary (CSV)")
+    btn_stats_export_frame = PushButton(text="Export per-frame colony summary (CSV)")
+
+    # --- Survival, genealogy & event-aligned analyses ---
+    km_event_cb = ComboBox(label="Survival event:",
+                           choices=[OUTCOME_DEATH, OUTCOME_MITOSIS,
+                                    OUTCOME_SENESCENCE, OUTCOME_EXIT])
+    btn_stats_km = PushButton(text="Kaplan-Meier survival")
+    btn_stats_cif = PushButton(text="Competing risks (CIF)")
+    btn_stats_imt = PushButton(text="Cell cycle (IMT) & generations")
+    btn_stats_sisters = PushButton(text="Sister-cell correlation")
+    ev_align_event_cb = ComboBox(label="Align t=0 to:",
+                                 choices=list(biostats.EVENT_CHOICES))
+    ev_align_col_cb = ComboBox(label="Aligned metric:",
+                               choices=["area_px", "nii", "circularity", "roundness", "aspect"])
+    btn_stats_ev_align = PushButton(text="Event-aligned trajectory")
+    btn_stats_paired = PushButton(text="Paired phase transition")
+    btn_stats_pulses = PushButton(text="Detect signaling pulses")
+
+    # --- Multi-experiment, inter-rater & publication export ---
+    btn_superplot = PushButton(text="Multi-experiment SuperPlot...")
+    btn_inter_rater = PushButton(text="Inter-rater agreement...")
+    btn_pub_export = PushButton(text="Save last plot (SVG/PDF/PNG)...")
 
     # ---- new: temporal-gradient boxplot ----
     lbl_gradient = Label(value="--- TEMPORAL GRADIENT ---")
@@ -2448,6 +2690,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         raw_numeric.extend(c for c in new if c not in raw_numeric)
         _extend(gradient_value, new)
         _extend(traj_y, new)
+        _extend(ev_align_col_cb, new)
         if custom_source.value == "per-frame table":
             _extend(custom_x, new)
             _extend(custom_y, new)
@@ -2520,6 +2763,115 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             return show_error("Tracks too short / no data for MSD.")
         stats.show(fig)
 
+    @btn_stats_km.clicked.connect
+    def _s_km():
+        ev = km_event_cb.value
+        ev_tuple = ((OUTCOME_DEATH, OUTCOME_DEATH_OR_SENESCENCE) if ev == OUTCOME_DEATH else
+                    (OUTCOME_SENESCENCE, OUTCOME_DEATH_OR_SENESCENCE) if ev == OUTCOME_SENESCENCE else
+                    (ev,))
+        try:
+            fig = biostats.kaplan_meier_figure(
+                stats_df(), event_outcomes=ev_tuple,
+                frame_interval=frame_interval_input.value,
+                time_table=time_axis["table"])
+            stats.show(fig)
+        except Exception as exc:
+            show_error(str(exc))
+
+    @btn_stats_imt.clicked.connect
+    def _s_imt():
+        try:
+            fig = biostats.imt_and_generation_figure(
+                stats_df(), summary=get_summary(),
+                frame_interval=frame_interval_input.value,
+                time_table=time_axis["table"])
+            stats.show(fig)
+        except Exception as exc:
+            show_error(str(exc))
+
+    @btn_stats_sisters.clicked.connect
+    def _s_sisters():
+        try:
+            fig = biostats.sister_correlation_figure(
+                stats_df(), summary=get_summary(),
+                frame_interval=frame_interval_input.value,
+                time_table=time_axis["table"])
+            stats.show(fig)
+        except Exception as exc:
+            show_error(str(exc))
+
+    @btn_stats_ev_align.clicked.connect
+    def _s_ev_align():
+        try:
+            fig = biostats.event_aligned_figure(
+                stats_df(), value_col=ev_align_col_cb.value,
+                event=ev_align_event_cb.value,
+                treatment_config=treatment_config,
+                frame_interval=frame_interval_input.value,
+                time_table=time_axis["table"],
+                mask=state.mask)
+            stats.show(fig)
+        except Exception as exc:
+            show_error(str(exc))
+
+    @btn_stats_cif.clicked.connect
+    def _s_cif():
+        try:
+            fig = biostats.competing_risks_figure(
+                stats_df(), frame_interval=frame_interval_input.value,
+                time_table=time_axis["table"])
+            stats.show(fig)
+        except Exception as exc:
+            show_error(str(exc))
+
+    @btn_stats_paired.clicked.connect
+    def _s_paired():
+        try:
+            fig = biostats.paired_phase_figure(
+                stats_df(), value_col=ev_align_col_cb.value,
+                mask=state.mask)
+            stats.show(fig)
+        except Exception as exc:
+            show_error(str(exc))
+
+    @btn_stats_pulses.clicked.connect
+    def _s_pulses():
+        tid = int(id_a_input.value or 0) or None
+        try:
+            fig = biostats.pulse_detection_figure(
+                stats_df(), value_col=ev_align_col_cb.value,
+                track_id=tid, frame_interval=frame_interval_input.value)
+            stats.show(fig)
+        except Exception as exc:
+            show_error(str(exc))
+
+    @btn_superplot.clicked.connect
+    def _open_superplot():
+        dlg = ui_dialogs.SuperPlotDialog(None, default_folder=work_dir)
+        open_dialogs["superplot"] = dlg
+        dlg.show()
+        dlg.raise_()
+
+    @btn_inter_rater.clicked.connect
+    def _open_inter_rater():
+        def _jump_track(tid):
+            sub = state.df.loc[state.df[COL_TRACK] == int(tid), COL_FRAME].dropna()
+            f0 = int(sub.min()) if not sub.empty else current_frame()
+            jump_to(f0, int(tid))
+        dlg = ui_dialogs.InterRaterDialog(None, default_a=work_dir, on_jump=_jump_track)
+        open_dialogs["inter_rater"] = dlg
+        dlg.show()
+        dlg.raise_()
+
+    @btn_pub_export.clicked.connect
+    def _open_pub_export():
+        fig = stats.last_figure()
+        if fig is None:
+            return show_error("Generate a plot first.")
+        out_dir, _ = _exports_dir_and_base()
+        dlg = ui_dialogs.PublicationExportDialog(None, fig=fig, default_dir=out_dir)
+        dlg.exec_()
+
     @btn_stats_export.clicked.connect
     def _s_export():
         # same time unit as <base>_summary.csv of SAVE ALL (hours once the time
@@ -2536,6 +2888,25 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             return
         s.to_csv(path, index=False)
         show_info(f"Summary exported: {path}")
+
+    @btn_stats_export_frame.clicked.connect
+    def _s_export_frame():
+        d = stats_df()
+        feat = exports.features_table(
+            d, state.mask, pixel_size=pixel_size_input.value,
+            frame_interval=frame_interval_input.value,
+            extra_tables=list(extra_feature_tables) or None,
+            time_table=time_axis["table"])
+        fs = exports.frame_summary_table(feat, df=d, time_table=time_axis["table"])
+        if fs.empty:
+            return show_error("No valid frames to export.")
+        path, _ = QFileDialog.getSaveFileName(
+            None, "Export per-frame colony summary",
+            "colony_frame_summary.csv", "CSV Files (*.csv)")
+        if not path:
+            return
+        fs.to_csv(path, index=False)
+        show_info(f"Per-frame colony summary exported ({len(fs)} frames): {path}")
 
     @btn_gradient.clicked.connect
     def _gradient():
@@ -2758,67 +3129,18 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
 
     _bind(".", _next_unreviewed)
     _bind(",", _skip)
+    _bind("a", _next_anomaly)
     _bind("Control-S", on_save)
 
     # ==================================================================
-    # PANELS
+    # PANELS (assembled via curator.ui_sections)
     # ==================================================================
-    # The panel is long (40+ tools). Instead of a flat column separated by faint
-    # text labels, the tools are grouped into titled, collapsible sections so the
-    # ones you are not using can be folded away. Each section is still its own
-    # magicgui Container (so input labels like "ID [A]:" are preserved and no
-    # button is recreated or re-wired); the Container is only wrapped in a
-    # collapsible box. superqt's QCollapsible ships with napari; if it is somehow
-    # missing we fall back to a plain titled QGroupBox (no folding, still grouped).
     _section_refs = []  # keep Container wrappers alive past GC
 
-    try:
-        from superqt import QCollapsible
-        _HAVE_COLLAPSIBLE = True
-    except Exception:
-        _HAVE_COLLAPSIBLE = False
-
     def _section(title, widgets, collapsed=False):
-        inner = Container(widgets=widgets, labels=True)
-        _section_refs.append(inner)
-        try:
-            inner.native.layout().setContentsMargins(8, 6, 8, 6)
-        except Exception:
-            pass
-        if _HAVE_COLLAPSIBLE:
-            box = QCollapsible(title)
-            box.addWidget(inner.native)
-            # A slightly heavier, left-aligned header reads as a real section
-            # divider without shouting; keep it sober for a scientific tool.
-            try:
-                box.toggleButton().setStyleSheet(
-                    "text-align:left; border:none; outline:none;"
-                    "font-weight:600; padding:4px 2px;")
-                box.setDuration(120)
-            except Exception:
-                pass
-            (box.collapse if collapsed else box.expand)(animate=False)
-            return box
-        gb = QGroupBox(title)
-        lay = QVBoxLayout(gb)
-        lay.setContentsMargins(8, 6, 8, 6)
-        lay.addWidget(inner.native)
-        return gb
-
-    def _build_panel(sections):
-        """Stack section boxes (each a QCollapsible/QGroupBox) into a scrollable column."""
-        host = QWidget()
-        col = QVBoxLayout(host)
-        col.setContentsMargins(4, 4, 4, 4)
-        col.setSpacing(6)
-        for box in sections:
-            col.addWidget(box)
-        col.addStretch(1)
-        return host
+        return ui_sections.make_section(title, widgets, _section_refs, collapsed=collapsed)
 
     # ---- Curation tab ----
-    # A fixed header (selection + progress) stays visible above the sections so
-    # the [A]/[B] inputs are always reachable; only the tool groups fold.
     curation_header = Container(widgets=[
         instruction, progress_label, id_a_input, id_b_input, flag_filter], labels=True)
     _section_refs.append(curation_header)
@@ -2832,7 +3154,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         _section("NAVIGATION & VIEW",
                  [btn_focus, btn_tracks, btn_lineage_focus, lineage_progress,
                   btn_lineage_reviewed, btn_next_unreviewed, btn_skip_single,
-                  btn_shuffle, btn_undo]),
+                  btn_next_anomaly, btn_shuffle, btn_undo, btn_redo]),
         _section("BASIC CURATION",
                  [btn_merge, btn_swap_future, btn_swap_local, btn_new_track,
                   btn_sync_frame, btn_sync_all, btn_harmonize, btn_delete,
@@ -2853,21 +3175,12 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                  collapsed=True),
         _section("DIAGNOSTICS & EXPORT",
                  [btn_diagnose, btn_triage, btn_relink, gap_method, btn_fill_gaps,
-                  btn_swaps, btn_morph, btn_export_cell, btn_export_video, save_backup_cb, btn_save],
+                  btn_swaps, btn_morph, btn_export_cell, btn_export_video,
+                  btn_export_ctc, btn_export_geff, save_backup_cb, btn_save],
                  collapsed=True),
     ]
-    curation_host = QWidget()
-    _clay = QVBoxLayout(curation_host)
-    _clay.setContentsMargins(4, 4, 4, 4)
-    _clay.setSpacing(6)
-    _clay.addWidget(curation_header.native)
-    for box in curation_sections:
-        _clay.addWidget(box)
-    _clay.addStretch(1)
 
     # ---- Statistics tab ----
-    # Calibration + filters stay visible (they affect every plot); the plot
-    # groups fold. The advanced plot builders start collapsed.
     stats_header = Container(widgets=[
         pixel_size_input, frame_interval_input, exclude_border_cb,
         exclude_interp_cb, export_window], labels=True)
@@ -2883,7 +3196,15 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                   btn_stats_lifetime, btn_stats_migration,
                   btn_stats_motility, btn_stats_area, btn_stats_growth,
                   btn_stats_outcomes, btn_stats_division, btn_stats_msd,
-                  btn_stats_export]),
+                  btn_stats_export, btn_stats_export_frame]),
+        _section("SURVIVAL, GENEALOGY & EVENTS",
+                 [km_event_cb, btn_stats_km, btn_stats_cif, btn_stats_imt,
+                  btn_stats_sisters, ev_align_event_cb, ev_align_col_cb,
+                  btn_stats_ev_align, btn_stats_paired, btn_stats_pulses],
+                 collapsed=True),
+        _section("MULTI-EXPERIMENT & TOOLS",
+                 [btn_superplot, btn_inter_rater, btn_pub_export],
+                 collapsed=True),
         _section("TEMPORAL GRADIENT",
                  [gradient_value, gradient_group, btn_gradient], collapsed=True),
         _section("TRAJECTORY PLOTS",
@@ -2899,37 +3220,14 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                   ring_dilation, ring_gap, neighbor_gap, use_ellipse_cb,
                   btn_ring_preview, btn_ring_sweep,
                   btn_time_axis, lbl_time_axis,
-                  btn_erk, btn_53bp1], collapsed=True),
+                  btn_erk, btn_53bp1, btn_foci], collapsed=True),
     ]
-    stats_host = QWidget()
-    _slay = QVBoxLayout(stats_host)
-    _slay.setContentsMargins(4, 4, 4, 4)
-    _slay.setSpacing(6)
-    _slay.addWidget(stats_header.native)
-    for box in stats_sections:
-        _slay.addWidget(box)
-    _slay.addStretch(1)
 
-    def _scroll(host):
-        # Status labels and long channel names used to widen the column past the
-        # dock (sideways scrollbar, clipped buttons): wrap labels, let combos
-        # shrink, and scroll vertically only.
-        from qtpy.QtCore import Qt
-        from qtpy.QtWidgets import QLabel, QComboBox
-        for lab in host.findChildren(QLabel):
-            lab.setWordWrap(True)
-        for cb in host.findChildren(QComboBox):
-            cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-            cb.setMinimumContentsLength(8)
-        sc = QScrollArea()
-        sc.setWidgetResizable(True)
-        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        sc.setWidget(host)
-        sc.setMinimumWidth(380)
-        return sc
-
-    curation_scroll = _scroll(curation_host)
-    stats_scroll = _scroll(stats_host)
+    curation_scroll = ui_sections.build_scrollable_panel(
+        curation_header.native, curation_sections,
+        extra_header_widgets=[cell_summary_card])
+    stats_scroll = ui_sections.build_scrollable_panel(
+        stats_header.native, stats_sections)
 
     viewer.window.add_dock_widget(curation_scroll, name="Curation tools", area="right")
     try:
@@ -2938,6 +3236,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         viewer.window.add_dock_widget(stats_scroll, name="Statistics", area="right")
 
     update_visuals()
+    _refresh_cell_card()
     _refresh_lineage_progress()
     _update_reviewed_button()
     napari.run()

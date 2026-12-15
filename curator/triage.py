@@ -172,7 +172,10 @@ def _per_track_metrics(d):
     metrics["lifetime"] = g[COL_FRAME].nunique().astype(float)
     dx = g[COL_X].diff()
     dy = g[COL_Y].diff()
-    step = np.sqrt(dx.to_numpy(float) ** 2 + dy.to_numpy(float) ** 2)
+    # per FRAME, not per row: a step across a hole of k frames is k frames long
+    dt = g[COL_FRAME].diff().to_numpy(float)
+    dt = np.where(np.isfinite(dt) & (dt > 0), dt, np.nan)
+    step = np.sqrt(dx.to_numpy(float) ** 2 + dy.to_numpy(float) ** 2) / dt
     metrics["mobility"] = (pd.Series(step, index=d.index)
                            .groupby(d[COL_TRACK]).mean())
     if COL_AREA in d.columns:

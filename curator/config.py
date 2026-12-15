@@ -287,7 +287,12 @@ def thresholds_from_dataset(df, base: "Thresholds | None" = None) -> "Thresholds
                 continue
             x = g[COL_X].to_numpy(dtype=float)
             y = g[COL_Y].to_numpy(dtype=float)
-            steps.append(np.sqrt(np.diff(x) ** 2 + np.diff(y) ** 2))
+            fr = g[COL_FRAME].to_numpy(dtype=float)
+            # max_jump_px is a PER-FRAME displacement: only steps between
+            # consecutive frames estimate it. A step across a dropped detection
+            # covers several frames and used to inflate the percentile.
+            one = np.diff(fr) == 1
+            steps.append(np.sqrt(np.diff(x) ** 2 + np.diff(y) ** 2)[one])
         if steps:
             allsteps = np.concatenate(steps)
             allsteps = allsteps[np.isfinite(allsteps)]
