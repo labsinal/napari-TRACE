@@ -865,3 +865,261 @@ def count_nuclear_foci(channel_stack: np.ndarray,
                 f"{channel_name}_foci_area_frac": float(min(1.0, foci_px / area)),
             })
     return pd.DataFrame(rows, columns=cols)
+
+
+# ---------------------------------------------------------------------------
+# Competing Risks: Aalen-Johansen Cumulative Incidence Functions (CIF)
+# ---------------------------------------------------------------------------
+_CIF_COLORS = {
+    OUTCOME_MITOSIS: "#C44E52",
+    OUTCOME_DEATH: "#2b2b2b",
+    OUTCOME_SENESCENCE: "#8172B3",
+    OUTCOME_EXIT: "#4C72B0",
+}
+
+
+def competing_risks_cif(df: pd.DataFrame,
+                        events: tuple[str, ...] = (OUTCOME_DEATH, OUTCOME_MITOSIS, OUTCOME_SENESCENCE),
+                        frame_interval: float = 1.0,
+                        time_table: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Aalen-Johansen Cumulative Incidence Functions (CIF) for competing fates.
+
+    Unlike single-event Kaplan-Meier (which treats competing terminal fates as
+    right-censored and therefore overestimates cumulative probability), Aalen-
+    Johansen tracks the overall event-free survival ``S(t-)`` across ALL
+    competing events and accumulates each cause ``k`` as:
+        ``CIF_k(t) = sum_{t_i <= t} S(t_i-) * (d_{k,i} / n_i)``
+    where ``Exit`` / ``none`` / ``Ambiguous`` remain true right-censoring.
+    Legacy ``Death/Senescence`` rows are mapped to ``Death`` when present.
+    """
+    d = _clean_tracks(df)
+    ev_list = list(events)
+    cols = ["time", "n_risk", "event_free_survival"] + [f"cif_{e}" for e in ev_list]
+    if d.empty:
+        return pd.DataFrame(columns=cols)
+
+    t_of, modal_h = _time_lookup(time_table)
+    lower_to_canon = {e.lower(): e for e in ev_list}
+    if OUTCOME_DEATH.lower() in lower_to_canon:
+        lower_to_canon[OUTCOME_DEATH_OR_SENESCENCE.lower()] = lower_to_canon[OUTCOME_DEATH.lower()]
+
+    durations, causes = [], []
+    for _tid, g in d.groupby(COL_TRACK):
+        fr = g[COL_FRAME].to_numpy(dtype=float)
+        first, last = int(fr.min()), int(fr.max())
+        if t_of is not None:
+            span = t_of.get(last, np.nan) - t_of.get(first, np.nan)
+            dur = span + (modal_h if np.isfinite(modal_h) else 0.0)
+        else:
+            dur = (last - first + 1) * float(frame_interval)
+        outs = [str(v) for v in g[COL_OUTCOME]
+                if str(v) not in ("", "nan", "None", "Unknown")] if COL_OUTCOME in g else []
+        oc = outs[0] if outs else "none"
+        cause = lower_to_canon.get(oc.lower(), "")
+        if np.isfinite(dur) and dur >= 0:
+            durations.append(float(dur))
+            causes.append(cause)
+
+    t = np.asarray(durations, dtype=float)
+    c = np.asarray(causes, dtype=object)
+    if t.size == 0:
+        return pd.DataFrame(columns=cols)
+
+    uniq = np.sort(np.unique(t))
+    s_prev = 1.0
+    cif = {e: 0.0 for e in ev_list}
+    rows = [{"time": 0.0, "n_risk": int(t.size), "event_free_survival": 1.0,
+             **{f"cif_{e}": 0.0 for e in ev_list}}]
+    for ti in uniq:
+        at_risk = int(np.sum(t >= ti))
+        at_t = (t == ti)
+        d_total = 0
+        if at_risk > 0:
+            for e in ev_list:
+                d_k = int(np.sum(at_t & (c == e)))
+                if d_k > 0:
+                    cif[e] += s_prev * (d_k / at_risk)
+                    d_total += d_k
+            if d_total > 0:
+                s_prev *= (1.0 - d_total / at_risk)
+        rows.append({
+            "time": float(ti), "n_risk": at_risk,
+            "event_free_survival": float(s_prev),
+            **{f"cif_{e}": float(cif[e]) for e in ev_list},
+        })
+    return pd.DataFrame(rows, columns=cols)
+
+
+def competing_risks_figure(df: pd.DataFrame,
+                           events: tuple[str, ...] = (OUTCOME_DEATH, OUTCOME_MITOSIS, OUTCOME_SENESCENCE),
+                           frame_interval: float = 1.0,
+                           time_table: pd.DataFrame | None = None,
+                           title: str | None = None):
+    """Plot Aalen-Johansen Cumulative Incidence curves for competing fates."""
+    tbl = competing_risks_cif(df, events=events, frame_interval=frame_interval,
+                              time_table=time_table)
+    if tbl.empty:
+        raise ValueError("No valid tracks for competing risks analysis.")
+    fig, ax = plt.subplots(figsize=(9.0, 5.5))
+    palette = plt.get_cmap("tab10")
+    for idx, e in enumerate(events):
+        col = f"cif_{e}"
+        if col not in tbl.columns:
+            continue
+        color = _CIF_COLORS.get(e, palette(idx % 10))
+        final_p = float(tbl[col].iloc[-1]) * 100.0
+        ax.step(tbl["time"], tbl[col], where="post", linewidth=2.2,
+                color=color, label=f"{e} (final {final_p:.1f}%)")
+    ax.step(tbl["time"], tbl["event_free_survival"], where="post",
+            linewidth=1.5, linestyle="--", color="#888888",
+            label=f"Event-free ({float(tbl['event_free_survival'].iloc[-1]) * 100:.1f}%)")
+
+    unit = "h" if (time_table is not None and not time_table.empty) else (
+        "min" if frame_interval != 1.0 else "frames")
+    ax.set_title(title or "Competing risks — Aalen-Johansen cumulative incidence",
+                 fontweight="bold")
+    ax.set_xlabel(f"Time ({unit})")
+    ax.set_ylabel("Cumulative probability")
+    ax.set_ylim(-0.03, 1.05)
+    ax.grid(alpha=0.3)
+    ax.legend(loc="best", fontsize=8.5, framealpha=0.9)
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# Paired Phase-Transition Comparison (same cells crossing phase A -> phase B)
+# ---------------------------------------------------------------------------
+def paired_phase_comparison(df: pd.DataFrame,
+                            value_col: str,
+                            phase_a: str = TREAT_CONTROL,
+                            phase_b: str = TREAT_TREATED,
+                            agg: str = "median",
+                            mask: np.ndarray | None = None) -> tuple[pd.DataFrame, dict]:
+    """Within-cell paired comparison for tracks observed in BOTH ``phase_a`` and ``phase_b``."""
+    d = _clean_tracks(df)
+    cols = [COL_TRACK, phase_a, phase_b, "delta"]
+    if d.empty or COL_TREATMENT not in d.columns:
+        return pd.DataFrame(columns=cols), compare_two_groups([], [], paired=True)
+    if value_col not in d.columns:
+        if value_col in analysis.MORPHOMETRY_COLS and mask is not None:
+            nm = analysis.nuclear_morphometry(mask)
+            if not nm.empty:
+                nm = nm.rename(columns={"track_id": COL_TRACK, "frame": COL_FRAME})
+                d = d.merge(nm[[COL_TRACK, COL_FRAME, value_col]],
+                            on=[COL_TRACK, COL_FRAME], how="left")
+        if value_col not in d.columns:
+            raise ValueError(f"Column '{value_col}' not found in table.")
+
+    d[value_col] = pd.to_numeric(d[value_col], errors="coerce")
+    d = d.dropna(subset=[value_col])
+    sub = d[d[COL_TREATMENT].astype(str).isin([phase_a, phase_b])]
+    if sub.empty:
+        return pd.DataFrame(columns=cols), compare_two_groups([], [], paired=True)
+
+    fn = "mean" if agg == "mean" else "median"
+    piv = sub.pivot_table(index=COL_TRACK, columns=COL_TREATMENT,
+                          values=value_col, aggfunc=fn)
+    if phase_a not in piv.columns or phase_b not in piv.columns:
+        return pd.DataFrame(columns=cols), compare_two_groups([], [], paired=True)
+    piv = piv[[phase_a, phase_b]].dropna().reset_index()
+    piv["delta"] = piv[phase_b] - piv[phase_a]
+    stat = compare_two_groups(piv[phase_a].to_numpy(dtype=float),
+                              piv[phase_b].to_numpy(dtype=float), paired=True)
+    return piv, stat
+
+
+def paired_phase_figure(df: pd.DataFrame,
+                        value_col: str,
+                        phase_a: str = TREAT_CONTROL,
+                        phase_b: str = TREAT_TREATED,
+                        agg: str = "median",
+                        mask: np.ndarray | None = None):
+    """Paired slopegraph of cells crossing ``phase_a`` -> ``phase_b`` + Wilcoxon test."""
+    piv, stat = paired_phase_comparison(df, value_col, phase_a=phase_a,
+                                        phase_b=phase_b, agg=agg, mask=mask)
+    if piv.empty:
+        raise ValueError(
+            f"No tracks observed in both '{phase_a}' and '{phase_b}' with finite '{value_col}'.")
+
+    fig, ax = plt.subplots(figsize=(6.8, 5.4))
+    va = piv[phase_a].to_numpy(dtype=float)
+    vb = piv[phase_b].to_numpy(dtype=float)
+    tids = piv[COL_TRACK].to_numpy(dtype=int)
+
+    for tid, ya, yb in zip(tids, va, vb):
+        col = "#C44E52" if yb >= ya else "#4C72B0"
+        ln, = ax.plot([0, 1], [ya, yb], "-o", color=col, alpha=0.45,
+                      linewidth=1.3, markersize=4.5)
+        ln.set_gid(f"track {int(tid)}")
+
+    ax.plot([0, 1], [np.median(va), np.median(vb)], "-s", color="black",
+            linewidth=2.6, markersize=7, zorder=5, label="Median")
+    ax.set_xticks([0, 1])
+    ax.set_xticklabels([f"{phase_a}\n(med={np.median(va):.3g})",
+                        f"{phase_b}\n(med={np.median(vb):.3g})"])
+    ax.set_xlim(-0.35, 1.35)
+    ax.set_ylabel(f"{value_col} (per-cell {agg})")
+    ax.set_title(f"Paired phase transition ({phase_a} -> {phase_b}, n={len(piv)} cells)",
+                 fontweight="bold")
+    pstr = format_pvalue(stat["pvalue"])
+    dstr = f", δ={stat['effect_size']:+.2f}" if np.isfinite(stat["effect_size"]) else ""
+    ax.text(0.03, 0.96, f"Wilcoxon paired: {pstr}{dstr}",
+            transform=ax.transAxes, va="top", fontsize=9,
+            bbox=dict(boxstyle="round", fc="white", ec="#cccccc", alpha=0.9))
+    ax.grid(axis="y", alpha=0.3)
+    ax.legend(loc="lower right", fontsize=8.5)
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# Pulse Detection Visualization
+# ---------------------------------------------------------------------------
+def pulse_detection_figure(df: pd.DataFrame,
+                           value_col: str,
+                           track_id: int | None = None,
+                           prominence: float | None = None,
+                           min_distance: int = 2,
+                           frame_interval: float = 1.0):
+    """2-panel pulse plot: selected (or top-pulsing) trace with peaks + population counts."""
+    peaks, summ = detect_pulses(df, value_col, prominence=prominence,
+                                min_distance=min_distance,
+                                frame_interval=frame_interval)
+    if summ.empty:
+        raise ValueError(f"No valid tracks with finite '{value_col}' for pulse detection.")
+
+    d = _clean_tracks(df)
+    if track_id is not None and int(track_id) in set(summ[COL_TRACK]):
+        focus_tid = int(track_id)
+    else:
+        focus_tid = int(summ.sort_values(["n_pulses", COL_TRACK],
+                                         ascending=[False, True])[COL_TRACK].iloc[0])
+
+    fig, axes = plt.subplots(1, 2, figsize=(12.2, 5.0))
+
+    # Left: trace of focus_tid with detected peak markers
+    sub = d[d[COL_TRACK] == focus_tid].dropna(subset=[value_col]).sort_values(COL_FRAME)
+    ln, = axes[0].plot(sub[COL_FRAME], sub[value_col], "-o", color="#4C72B0",
+                       linewidth=1.8, markersize=3.5, label=f"Track {focus_tid}")
+    ln.set_gid(f"track {focus_tid}")
+    pk = peaks[peaks[COL_TRACK] == focus_tid]
+    if not pk.empty:
+        axes[0].scatter(pk["peak_frame"], pk["peak_value"], color="#C44E52",
+                        marker="*", s=130, zorder=5,
+                        label=f"Detected pulses (n={len(pk)})")
+    axes[0].set_xlabel("Frame")
+    axes[0].set_ylabel(value_col)
+    axes[0].set_title(f"Signal pulses — Track {focus_tid}", fontweight="bold")
+    axes[0].grid(alpha=0.3)
+    axes[0].legend(loc="best", fontsize=8.5)
+
+    # Right: distribution of pulse counts across all tracks
+    counts = summ["n_pulses"].value_counts().sort_index()
+    axes[1].bar(counts.index.astype(str), counts.values, color="#55A868")
+    for i, v in enumerate(counts.values):
+        axes[1].text(i, v, str(int(v)), ha="center", va="bottom", fontweight="bold")
+    axes[1].set_xlabel("Pulses per track")
+    axes[1].set_ylabel("Number of tracks")
+    axes[1].set_title(f"Population pulse count (n={len(summ)} tracks, total={int(summ['n_pulses'].sum())})",
+                      fontweight="bold")
+    axes[1].grid(axis="y", alpha=0.3)
+    return fig

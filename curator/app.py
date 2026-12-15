@@ -42,7 +42,7 @@ _qt_app = None if _HEADLESS_CLI else _ensure_qt_app()
 
 from . import config  # noqa: E402
 from .config import COL_FRAME, Thresholds  # noqa: E402
-from . import autosave, data_io, io_adapters, treatment as treat  # noqa: E402
+from . import autosave, data_io, io_adapters, log as log_mod, treatment as treat  # noqa: E402
 from .state import CuratorState  # noqa: E402
 if not _HEADLESS_CLI:
     from .dialogs import ColumnMappingDialog, TreatmentDialog, ask_stack_or_folder  # noqa: E402
@@ -125,6 +125,7 @@ def main():
     else:
         work_dir, is_first = data_io.setup_working_directory(source_folder)
         print(f"{'First run -- working in place' if is_first else 'Reopening work folder'}: {work_dir}")
+    log_mod.setup_logging(work_dir)
 
     # -- resolve inputs --
     csv_path, mask_path, image_path, mask_folder, image_folder = io_adapters.resolve_paths(work_dir)
@@ -296,7 +297,7 @@ def main():
             print(f"Recorded channel missing, skipping: {fp}")
             continue
         try:
-            arr = _tiff.imread(fp)
+            arr = data_io.lazy_imread(fp)
         except Exception as exc:
             print(f"Could not read recorded channel {fp}: {exc}")
             continue

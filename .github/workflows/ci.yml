@@ -32,7 +32,11 @@ jobs:
       - name: Install package and test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[align]" pytest
+          pip install -e ".[align,geff]" pytest ruff
+
+      - name: Lint (ruff critical checks)
+        run: |
+          ruff check curator tests
 
       - name: Run full test suite (including headless UI & plot scripts)
         env:

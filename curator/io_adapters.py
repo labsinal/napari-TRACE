@@ -176,6 +176,131 @@ def export_ctc(df: pd.DataFrame, out_dir: str,
     return {"res_track": txt_path, "n_tracks": len(lines), "n_masks": n_masks}
 
 
+def _zarr_write_array(group, name: str, data: np.ndarray) -> None:
+    """Write a numpy array into a Zarr group (compatible with zarr v2 and v3)."""
+    arr = np.asarray(data)
+    if hasattr(group, "create_array"):
+        # zarr >= 3 (create_array accepts shape/dtype or data directly in >=3.0.4)
+        try:
+            group.create_array(name, data=arr, overwrite=True)
+            return
+        except TypeError:
+            za = group.create_array(name, shape=arr.shape, dtype=arr.dtype, overwrite=True)
+            za[...] = arr
+            return
+    group.array(name, arr, overwrite=True)
+
+
+def export_geff(df: pd.DataFrame, out_zarr_path: str) -> dict:
+    """Export curated tracking graph in GEFF (Graph Exchange File Format) Zarr layout.
+
+    Creates a directed graph Zarr store with:
+      * root attrs ``geff`` metadata (axes t/y/x, directed=True, track_node_props)
+      * ``nodes/ids`` (int64) and ``nodes/props/{t, y, x, track_id, parent_id}``
+      * ``edges/ids`` (E x 2 int64): consecutive frame links within each track
+        plus mother(last frame) -> daughter(first frame) division edges.
+    """
+    try:
+        import zarr
+    except ImportError as exc:
+        raise ImportError(
+            "GEFF export requires 'zarr'. Install with: pip install zarr"
+        ) from exc
+
+    d = df.dropna(subset=[COL_TRACK, COL_FRAME, COL_X, COL_Y]).copy()
+    d[COL_TRACK] = d[COL_TRACK].astype(int)
+    d[COL_FRAME] = d[COL_FRAME].astype(int)
+    d = d[(d[COL_TRACK] > 0) & (~d[COL_TRACK].map(config.is_quarantined_id))]
+    d = d.sort_values([COL_TRACK, COL_FRAME]).reset_index(drop=True)
+
+    n_nodes = len(d)
+    node_ids = np.arange(n_nodes, dtype=np.int64)
+    t_arr = d[COL_FRAME].to_numpy(dtype=np.int64)
+    y_arr = d[COL_Y].to_numpy(dtype=np.float64)
+    x_arr = d[COL_X].to_numpy(dtype=np.float64)
+    tid_arr = d[COL_TRACK].to_numpy(dtype=np.int64)
+    if COL_PARENT in d.columns:
+        par_arr = pd.to_numeric(d[COL_PARENT], errors="coerce").fillna(-1).astype(np.int64).to_numpy()
+    else:
+        par_arr = np.full(n_nodes, -1, dtype=np.int64)
+
+    edges = []
+    first_node_of: dict[int, int] = {}
+    last_node_of: dict[int, int] = {}
+    parent_of_track: dict[int, int] = {}
+
+    for tid, g in d.groupby(COL_TRACK, sort=False):
+        idxs = g.index.to_numpy(dtype=np.int64)
+        first_node_of[int(tid)] = int(idxs[0])
+        last_node_of[int(tid)] = int(idxs[-1])
+        for a, b in zip(idxs[:-1], idxs[1:]):
+            edges.append((int(a), int(b)))
+        if COL_PARENT in g.columns:
+            ps = g.loc[g[COL_PARENT] > 0, COL_PARENT]
+            if not ps.empty:
+                parent_of_track[int(tid)] = int(ps.iloc[0])
+
+    for child, mother in parent_of_track.items():
+        if mother in last_node_of and child in first_node_of and mother != child:
+            edges.append((last_node_of[mother], first_node_of[child]))
+
+    edge_arr = (np.asarray(edges, dtype=np.int64).reshape(-1, 2)
+                if edges else np.empty((0, 2), dtype=np.int64))
+
+    root = zarr.open_group(out_zarr_path, mode="w")
+    root.attrs["geff"] = {
+        "geff_version": "0.5.0",
+        "directed": True,
+        "axes": [
+            {"name": "t", "type": "time"},
+            {"name": "y", "type": "space"},
+            {"name": "x", "type": "space"},
+        ],
+        "track_node_props": {"lineage": "track_id"},
+        "node_props_metadata": {
+            k: {"identifier": k}
+            for k in ("t", "y", "x", "track_id", "parent_id")
+        },
+        "edge_props_metadata": {},
+    }
+    nodes_grp = root.create_group("nodes")
+    _zarr_write_array(nodes_grp, "ids", node_ids)
+    nprops = nodes_grp.create_group("props")
+    _zarr_write_array(nprops, "t", t_arr)
+    _zarr_write_array(nprops, "y", y_arr)
+    _zarr_write_array(nprops, "x", x_arr)
+    _zarr_write_array(nprops, "track_id", tid_arr)
+    _zarr_write_array(nprops, "parent_id", par_arr)
+
+    edges_grp = root.create_group("edges")
+    _zarr_write_array(edges_grp, "ids", edge_arr)
+
+    return {
+        "path": out_zarr_path,
+        "n_nodes": int(n_nodes),
+        "n_edges": int(edge_arr.shape[0]),
+        "n_tracks": int(len(first_node_of)),
+    }
+
+
+def load_geff(zarr_path: str) -> tuple[pd.DataFrame, np.ndarray, dict]:
+    """Read a GEFF Zarr store back into ``(df_internal_schema, edges, geff_meta)``."""
+    import zarr
+    root = zarr.open_group(zarr_path, mode="r")
+    meta = dict(root.attrs.get("geff", {}))
+    nprops = root["nodes"]["props"]
+    df = pd.DataFrame({
+        COL_TRACK: np.asarray(nprops["track_id"][:]).astype(int),
+        COL_FRAME: np.asarray(nprops["t"][:]).astype(int),
+        COL_Y: np.asarray(nprops["y"][:]).astype(float),
+        COL_X: np.asarray(nprops["x"][:]).astype(float),
+        COL_PARENT: np.asarray(nprops["parent_id"][:]).astype(int)
+        if "parent_id" in nprops else -1,
+    })
+    edges = np.asarray(root["edges"]["ids"][:], dtype=np.int64)
+    return df, edges, meta
+
+
 def load_table_any(csv_path: str, column_map: dict | None = None) -> pd.DataFrame:
     """Load a tracking table from any supported format onto the internal schema.
 

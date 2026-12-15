@@ -1,0 +1,12 @@
+name: napari-TRACE
+display_name: napari-TRACE Cell Tracking Curator
+visibility: public
+categories: ["Annotation", "Visualization", "Measurement"]
+contributions:
+  commands:
+    - id: napari-TRACE.launcher
+      python_name: curator.npe2_widget:TraceLauncherWidget
+      title: Open napari-TRACE Curator
+  widgets:
+    - command: napari-TRACE.launcher
+      display_name: napari-TRACE Curator

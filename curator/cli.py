@@ -115,6 +115,9 @@ def _cmd_export(args) -> int:
     if args.ctc:
         ctc_res = io_adapters.export_ctc(df, args.ctc, mask=mask, write_masks=not args.no_ctc_masks)
         print(f"CTC export: {ctc_res['n_tracks']} tracks, {ctc_res['n_masks']} masks -> {ctc_res['res_track']}")
+    if args.geff:
+        geff_res = io_adapters.export_geff(df, args.geff)
+        print(f"GEFF export: {geff_res['n_nodes']} nodes, {geff_res['n_edges']} edges -> {geff_res['path']}")
     return 0
 
 
@@ -218,6 +221,7 @@ def build_parser() -> argparse.ArgumentParser:
     pe.add_argument("--parquet", action="store_true", help="Also export .parquet tables")
     pe.add_argument("--ctc", default=None, help="Output dir for Cell Tracking Challenge export")
     pe.add_argument("--no-ctc-masks", action="store_true", help="CTC: write res_track.txt only")
+    pe.add_argument("--geff", default=None, help="Output .zarr path for GEFF graph export")
     pe.set_defaults(func=_cmd_export)
 
     pt = sub.add_parser("triage", help="Score tracks and build a triage queue headless")

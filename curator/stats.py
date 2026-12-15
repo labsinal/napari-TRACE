@@ -90,7 +90,17 @@ def _hover_track_ids(fig):
     fig.canvas.mpl_connect("motion_notify_event", on_move)
 
 
+_LAST_FIGURE = None
+
+
+def last_figure():
+    """Return the most recently shown matplotlib Figure (for publication export)."""
+    return _LAST_FIGURE
+
+
 def show(fig):
+    global _LAST_FIGURE
+    _LAST_FIGURE = fig
     _hover_track_ids(fig)
     fig.tight_layout()
     try:
