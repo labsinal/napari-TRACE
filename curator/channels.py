@@ -289,15 +289,16 @@ def split_multichannel(arr: np.ndarray, n_frames_hint: int | None = None,
 # Loading a single channel source (file or folder)
 # ---------------------------------------------------------------------------
 def _load_stack(path: str) -> np.ndarray:
-    """Read a TIF file or a folder of per-frame TIFs into a T x H x W array."""
+    """Read a TIF file or a folder of per-frame TIFs into a T x H x W array (lazy memmap)."""
+    from . import data_io
     if os.path.isdir(path):
         stack_path = os.path.join(
             os.path.dirname(path.rstrip("/\\")),
             os.path.basename(path.rstrip("/\\")) + "_stack.tif")
         if os.path.exists(stack_path):
-            return tifffile.imread(stack_path)
-        return io_adapters.build_stack_from_folder(path, stack_path)
-    return tifffile.imread(path)
+            return data_io.lazy_imread(stack_path)
+        return io_adapters.build_stack_from_folder(path, stack_path, lazy=True)
+    return data_io.lazy_imread(path)
 
 
 def load_channel_sources(paths, n_frames_hint: int | None = None

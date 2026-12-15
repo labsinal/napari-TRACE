@@ -148,6 +148,17 @@ def _cmd_triage(args) -> int:
 def _cmd_summary(args) -> int:
     work_dir, csv_path, df, mask = _load_session_headless(
         args.folder, csv_override=args.csv, mask_override=args.mask, need_mask=not args.no_mask)
+    if args.by_frame:
+        feat = exports.features_table(
+            df, mask, pixel_size=float(args.pixel_size),
+            frame_interval=float(args.frame_interval))
+        fs = exports.frame_summary_table(feat, df=df)
+        print(f"Frames: {len(fs)} | Mean cells/frame: "
+              f"{fs['n_cells'].mean():.1f}" if not fs.empty else "Frames: 0")
+        if args.out:
+            fs.to_csv(args.out, index=False)
+            print(f"Per-frame colony summary written -> {args.out}")
+        return 0
     summ = analysis.compute_track_summary(
         df, mask, pixel_size=float(args.pixel_size),
         frame_interval=float(args.frame_interval))
@@ -239,6 +250,8 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--no-mask", action="store_true", help="Skip loading the mask stack")
     ps.add_argument("--pixel-size", type=float, default=1.0)
     ps.add_argument("--frame-interval", type=float, default=1.0)
+    ps.add_argument("--by-frame", action="store_true",
+                    help="Export per-frame colony summary (one row per frame) instead of per-track")
     ps.add_argument("--out", default=None, help="Optional output CSV path")
     ps.set_defaults(func=_cmd_summary)
 
@@ -246,7 +259,8 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("folders", nargs="+", help="Curated experiment folders or exported CSVs")
     pa.add_argument("--condition", action="append", default=None,
                     help="Condition label per folder (repeatable, matches folders order)")
-    pa.add_argument("--kind", default="summary", choices=("summary", "features", "windows"))
+    pa.add_argument("--kind", default="summary",
+                    choices=("summary", "frame_summary", "features", "windows"))
     pa.add_argument("--validated", action="store_true", help="Prefer *_validated.csv tables")
     pa.add_argument("--metric", default="lifetime", help="Metric column to plot in SuperPlot")
     pa.add_argument("--out", default=None, help="Output pooled CSV or Parquet path")

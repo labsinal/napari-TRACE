@@ -32,7 +32,9 @@ validate that accepted batch with a random sample and an empirical error rate.
 - [Statistics tools](#statistics-tools)
 - [Generated files](#generated-files)
 - [Recommended first-time workflow](#recommended-first-time-workflow)
+- [Headless CLI & batch workflows](#headless-cli--batch-workflows)
 - [Known limitations](#known-limitations)
+- [Changes in 0.14.0](#changes-in-0140)
 - [Changes in 0.13.8](#changes-in-0138)
 - [Changes in 0.13.7](#changes-in-0137)
 - [Changes in 0.13.6](#changes-in-0136)
@@ -85,11 +87,35 @@ validate that accepted batch with a random sample and an empirical error rate.
   (with a fresh ID), then finish. Only the painted cells are refined: each keeps
   the pixels brighter than an Otsu threshold computed inside its own paint.
 - Statistics: lifetime, migration, motility, area, growth, outcomes, divisions,
-  MSD, a temporal-gradient boxplot, per-cell trajectory plots and a custom plot.
-- Video export (single cell or full screen) and a per-track CSV summary.
-- Atomic saving (with an optional backup of the previous files) that never touches your original files, and writes
-  derived export tables on save (per-frame features, accumulated time-windows,
-  per-track summary, plus a validated-cells copy of each).
+  MSD, a temporal-gradient boxplot, per-cell trajectory plots, custom plots,
+  automatic non-parametric statistical tests (**Mann-Whitney U**,
+  **Kruskal-Wallis + Holm-Bonferroni**, **Wilcoxon paired**, **Cliff's δ**),
+  right-censored **Kaplan-Meier survival** (+ Log-Rank test), **Competing Risks
+  (Aalen-Johansen CIF)**, **Inter-Mitotic Time (IMT) & generation analysis**,
+  **sister-cell correlation**, **event-aligned trajectories** (`t = 0` at
+  mitosis, death, birth or treatment start), **paired phase transitions**,
+  **signaling pulse detection**, and explicit **LoG nuclear foci counting**.
+- Multi-experiment pooling & **SuperPlots** (Lord et al. 2020) preserving
+  biological replicates, plus **inter-rater agreement** (Cohen's κ, division
+  Precision/Recall/F1, parent-link concordance) — both in the GUI and via the
+  headless CLI.
+- **Undo / Redo (`Ctrl+Z` / `Ctrl+Y`)** unified across curation operations and
+  mask brush edits (with lossless `zlib` compression for full-stack snapshots),
+  periodic crash-recovery **autosave**, live **cell `[A]` summary card**, and a
+  direct **Jump to next anomaly (`a`)** shortcut.
+- Streaming video export (single cell or full screen), per-track CSV summary,
+  **per-frame colony summary CSV** (one row per frame with population
+  mean/std/median across all cells), **Cell Tracking Challenge (CTC)** export,
+  **GEFF (`.zarr`)** tracking-graph export, optional **Parquet** export, and
+  publication vector figure export (**SVG/PDF/PNG** at configurable DPI).
+- Headless CLI (`napari-trace export | triage | summary | aggregate | compare`)
+  requiring no display/Qt, plus an **`npe2` plugin manifest** (`napari.yaml`)
+  for launching from napari's Plugins menu.
+- Atomic saving (with an optional backup of the previous files) that never
+  touches your original files, memory-mapped TIFF loading for large movies and
+  channels, and derived export tables on save (per-frame features, accumulated
+  time-windows, per-track summary, per-frame colony summary, plus a
+  validated-cells copy of each).
 
 ---
 
@@ -107,6 +133,8 @@ Python dependencies (see [`requirements.txt`](requirements.txt)):
 - `imageio[ffmpeg]` — optional, only for the video-export buttons
 - `opencv-python-headless` — optional (the `align` extra), only for the
   channel-alignment check; without it that one check is skipped and says so
+- `zarr` — optional (the `geff` extra), only for GEFF `.zarr` graph export
+- `pyarrow` — optional (the `parquet` extra), only for `.parquet` table export
 
 A working display is required: napari is an interactive GUI and will not run on
 a headless server without a virtual display.
@@ -224,14 +252,21 @@ contains `curator/`.
 project/                       # run from here
 ├── run_curator.py             # entry point: from curator.app import main
 ├── requirements.txt
+├── tests/                     # full pytest suite (unit, audit, legacy compat, UI)
 └── curator/                   # the package
     ├── __init__.py
-    ├── app.py                 # Qt bootstrap, argument parsing, load flow
+    ├── napari.yaml            # npe2 plugin manifest
+    ├── npe2_widget.py         # napari Plugins-menu launcher dock widget
+    ├── app.py                 # Qt bootstrap, CLI dispatch, load flow, crash recovery
+    ├── cli.py                 # headless batch CLI (export, triage, summary, aggregate, compare)
+    ├── log.py                 # structured console + session file logging
     ├── config.py              # column schema, vocabulary, thresholds, ID ranges
-    ├── state.py               # session state, undo history, ID pool
-    ├── data_io.py             # load/save (backup + atomic write)
-    ├── io_adapters.py         # format adapters (TrackMate, CTC) and file discovery
-    ├── channels.py            # extra fluorescence channels (display-only loading)
+    ├── state.py               # session state, delta/compressed undo & redo, ID pool
+    ├── autosave.py            # atomic crash-recovery autosave (.curator_autosave/)
+    ├── workers.py             # background Qt/napari thread worker helper
+    ├── data_io.py             # lazy memmap load & atomic versioned save
+    ├── io_adapters.py         # TrackMate, CTC & GEFF (.zarr) adapters, streaming stacker
+    ├── channels.py            # extra fluorescence channels (lazy memmap loading)
     ├── dialogs.py             # startup dialogs (column mapping, treatment)
     ├── treatment.py           # treatment-phase logic (control/treated/washout)
     ├── curation_ops.py        # curation operations (merge, swap, flags, lineage)
@@ -245,13 +280,21 @@ project/                       # run from here
     ├── review.py              # persistence of reviewed lineages
     ├── validated.py           # persistence of individually validated cells
     ├── triage_review.py       # persistence of triage checkboxes
-    ├── exports.py             # derived export tables (features, windows, validated)
+    ├── fluorescence.py        # fast bbox-cropped intensity, C/N, Haralick & LBP engine
+    ├── readout_cache.py       # per-frame incremental cache (C/N, texture, morphometry)
+    ├── exports.py             # derived export tables (features, windows, summary, frame_summary)
+    ├── biostats.py            # inferential tests, Kaplan-Meier, CIF, IMT, sisters, events, pulses, foci
+    ├── aggregator.py          # multi-experiment pooling & SuperPlots (Lord et al. 2020)
+    ├── inter_rater.py         # inter-rater agreement (Cohen's kappa, division F1)
     ├── audit.py               # action audit log
-    ├── stats.py               # statistics and all plots
+    ├── stats.py               # statistics, plots & publication vector export
     ├── tree_plot.py           # lineage tree plot
     ├── track_plots.py         # track-plot utilities
-    ├── ui.py                  # napari viewer and panel assembly
-    └── ui_panels.py           # auxiliary panels (diagnostics, triage, relink)
+    ├── ui.py                  # napari viewer and workflow wiring
+    ├── ui_panels.py           # auxiliary panels (diagnostics, triage, relink, timeline)
+    ├── ui_dialogs.py          # SuperPlot, inter-rater & publication export dialogs
+    ├── ui_widgets.py          # live cell [A] summary card & next-anomaly navigator
+    └── ui_sections.py         # modular collapsible panel layout builder
 ```
 
 Experiment data (CSV, mask, image) lives **outside** this tree, in the folder you
@@ -1295,7 +1338,9 @@ Everything is added to the experiment folder itself (or to an older
 | `lineage_review.json` | Which lineages (by root) you marked reviewed. |
 | `cell_validation.json` | Which individual cells you confirmed in a validation sample. |
 | `triage_review.json` | Which triage-queue cells you ticked off as triaged. |
-| `exports/<base>_*.csv` | Derived tables. On SAVE ALL: `validated_cells`, `features`, `windows`, `summary` (each also as a `_validated` copy), plus `fluorescence` when a channel is marked "measure". Written immediately by their buttons: `<channel>_cn_ratio`, `<channel>_nuclear_texture`, each with a `.cache.json` of per-frame fingerprints so only edited frames are recomputed (see Fluorescence channels & features). |
+| `exports/<base>_*.csv` | Derived tables. On SAVE ALL: `validated_cells`, `features`, `windows`, `summary`, `frame_summary` (per-frame colony mean/std/median across all cells, each also as a `_validated` copy), plus `fluorescence` when a channel is marked "measure". Written immediately by their buttons: `<channel>_cn_ratio`, `<channel>_nuclear_texture`, `<channel>_foci` (LoG foci count, mean intensity & area fraction, also merged into `features.csv` on save), each with a `.cache.json` of per-frame fingerprints where cached. |
+| `curator_session.log` | Structured session log for troubleshooting errors or warnings. |
+| `.curator_autosave/` | Temporary crash-recovery table snapshot written periodically when edits are unsaved; deleted automatically on SAVE ALL. |
 
 The saved CSV uses the internal schema (`track_id`, `frame`, `pos_x`, `pos_y`,
 `outcome`, `parent_id`, `continuous_label`, `treatment`, `at_border`, `area_px`)
@@ -1323,6 +1368,33 @@ and round-trips with the file.
 9. **SAVE ALL.**
 10. Open the **Statistics** tab, calibrate pixel/frame, then generate figures and
     export the summary.
+
+---
+
+## Headless CLI & batch workflows
+
+All batch utilities run **without importing Qt or opening a display** (safe on headless servers and clusters):
+
+```bash
+# Re-run all derived exports (features, windows, summary, frame_summary) + optional Parquet / CTC / GEFF
+napari-trace export ./exp_01 --pixel-size 0.65 --frame-interval 10 --parquet --ctc ./ctc_out --geff ./exp_01.zarr
+
+# Score tracks and write a triage queue table
+napari-trace triage ./exp_01 --cutoff 0.7 --out triage.csv
+
+# Compute per-track summary, or per-frame colony summary (--by-frame)
+napari-trace summary ./exp_01 --out summary.csv
+napari-trace summary ./exp_01 --by-frame --out colony_by_frame.csv
+
+# Pool multiple curated experiments preserving biological replicates and render a SuperPlot
+napari-trace aggregate ./ctrl_1 ./ctrl_2 ./ctrl_3 ./tmz_1 ./tmz_2 ./tmz_3 \
+  --condition Control --condition Control --condition Control \
+  --condition TMZ --condition TMZ --condition TMZ \
+  --metric lifetime --validated --out pooled.csv --plot superplot.svg
+
+# Inter-rater agreement between two curated sessions of the same movie (Cohen's kappa & division F1)
+napari-trace compare ./session_curator_A ./session_curator_B --frame-tol 2 --out agreement.json
+```
 
 ---
 
@@ -1385,6 +1457,29 @@ and round-trips with the file.
   prediction. This is intended (it prevents overshoot), but it means choosing
   "spline" does not guarantee a curved fill — the status message names the method
   actually used per fill.
+
+---
+
+## Changes in 0.14.0
+
+Major feature, performance and memory release (fully backward-compatible with folders curated by every earlier version — pre-0.10 sibling `_curated` folders, 0.10–0.11 `treatment`/`Death/Senescence` sessions, and 0.12–0.13.x sessions with whole-cell masks, recorded channels and v1 caches):
+
+- **~24× faster fluorescence quantification:** `measure_intensity`, `haralick_features` and `lbp_features` now operate on per-nucleus padded bounding boxes (`label_bboxes`, safe for quarantined IDs ≥ 10⁹) instead of running dilations on the full frame per cell.
+- **Faster `SAVE ALL` with incremental morphometry cache:** `nuclear_morphometry` runs once per save (shared across `features`, `windows` and `summary`) instead of three times, and is cached per frame (`readout_cache.morphometry_readout`).
+- **Major lossless RAM reductions (bit-identical numbers):**
+  - `haralick_features` streams frame-by-frame instead of allocating two full 3-D `float64` copies of the channel stack.
+  - Full-stack undo/redo snapshots are compressed losslessly with `zlib` (level 1), and `merge`/`relabel_new`/`delete_track` snapshot only the frames actually touched.
+  - Read-only raw movie and extra fluorescence channels use memory-mapped TIFF loading (`data_io.lazy_imread`), `readout_cache` uses zero-copy `_FrameIndexView`, `LAYER_XRAY` / `_cell_focus` use lazy per-frame dask views, `build_stack_from_files` streams frames with `TiffWriter`, `cells.link_cells` supports `in_place=True`, and video exports stream via `imageio.get_writer`.
+- **Gap-aware anomaly & triage fixes:** `thresholds_from_dataset`, `detect_anomalies` jump checks and `triage._per_track_metrics` now account for real frame gaps (`dt`) consistently with the 0.13.6 motility fixes.
+- **New scientific & statistical analyses (`curator.biostats` + Statistics tab):**
+  - Automatic non-parametric tests (**Mann-Whitney U**, **Kruskal-Wallis + Holm-Bonferroni**, **Wilcoxon paired**, **Cliff's δ**) annotated on group plots.
+  - Right-censored **Kaplan-Meier survival** (+ Mantel-Cox Log-Rank test) and **Competing Risks (Aalen-Johansen CIF)**.
+  - **Inter-Mitotic Time (IMT) & generation analysis**, **sister-cell correlation** (Spearman ρ + fate concordance), **event-aligned trajectories** (`t = 0` at mitosis, death, senescence, exit, birth or treatment start), and **paired phase transition** slopegraphs.
+  - **Signaling pulse detection** (`detect_pulses` + plot) and explicit **LoG nuclear foci counting** (`Count nuclear foci (LoG)` → writes `exports/<base>_<channel>_foci.csv`, adds columns immediately to all plot selectors, and merges into `features.csv` on `SAVE ALL`).
+- **Per-frame colony summary export:** new `exports/<base>_frame_summary.csv` (and `_validated.csv`) written automatically on `SAVE ALL`, plus a dedicated **Export per-frame colony summary (CSV)** button in Statistics and `napari-trace summary --by-frame` in the CLI — one row per frame with `n_cells`, `n_divisions`, `total_area_px`, `colony_spread_px`, and `mean`/`std`/`median` across all cells for every numeric feature.
+- **Multi-experiment SuperPlots & Inter-Rater Agreement:** new GUI dialogs (`Multi-experiment SuperPlot...`, `Inter-rater agreement...`, `Save last plot (SVG/PDF/PNG)...`) and matching CLI commands (`aggregate`, `compare`).
+- **Curation UX & reliability:** unified **Undo/Redo (`Ctrl+Z` / `Ctrl+Y`)** including mask brush edits, periodic crash-recovery **autosave** (`.curator_autosave/`), live **cell `[A]` summary card**, **Jump to next anomaly (`a`)** shortcut, cancellable background workers (`curator.workers`) for heavy operations, and structured session logging (`curator_session.log`).
+- **Interoperability & engineering:** **CTC** (`Export CTC format...`) and **GEFF (`.zarr`)** (`Export GEFF (.zarr)...`) export + optional **Parquet** export, validated **`npe2` plugin manifest** (`curator/napari.yaml`), headless **CLI**, synchronized `requirements.txt` version pins, `tests/` test layout, and GitHub Actions CI (`pytest` + `ruff`).
 
 ---
 

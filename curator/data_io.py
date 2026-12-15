@@ -298,7 +298,8 @@ def load_data(csv_path, mask_path, image_path, column_map,
         if os.path.exists(stack_path):
             images = lazy_imread(stack_path, prefer_memmap=lazy_images)
         else:
-            images = io_adapters.build_stack_from_folder(image_folder, stack_path)
+            images = io_adapters.build_stack_from_folder(
+                image_folder, stack_path, lazy=lazy_images)
         image_path = stack_path
     else:
         images = lazy_imread(image_path, prefer_memmap=lazy_images)

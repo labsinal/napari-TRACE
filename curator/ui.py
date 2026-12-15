@@ -146,6 +146,43 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     _CELL_XRAY = LAYER_CELL + "_focus"
     cell_focus = {"hid": False}
 
+    class _LazyXRayArray:
+        """Per-frame lazy mask view showing only ``keep_ids`` (avoids 3-D uint32 copies).
+
+        Slices on demand when napari displays a single frame ``t`` (~1 plane in
+        RAM instead of a full 3-D uint32 duplicate), and supports ``np.asarray`` /
+        ``np.unique`` cleanly for inspection and tests.
+        """
+
+        def __init__(self, arr, keep_ids):
+            self._arr = arr
+            self._keep = np.asarray(sorted({int(i) for i in keep_ids}), dtype=arr.dtype)
+            self.shape = arr.shape
+            self.ndim = arr.ndim
+            self.dtype = arr.dtype
+            self.size = arr.size
+
+        def __len__(self):
+            return len(self._arr)
+
+        def __getitem__(self, key):
+            sub = np.asarray(self._arr[key])
+            if self._keep.size == 0:
+                return np.zeros_like(sub)
+            return np.where(np.isin(sub, self._keep), sub, np.asarray(0, dtype=self.dtype))
+
+        def __array__(self, dtype=None, copy=None):
+            out = np.empty(self.shape, dtype=dtype or self.dtype)
+            for f in range(self.shape[0]):
+                out[f] = self[f]
+            return out
+
+    def _lazy_xray(arr, keep_ids):
+        if getattr(arr, "ndim", 0) == 3:
+            return _LazyXRayArray(arr, keep_ids)
+        keep = np.asarray(sorted({int(i) for i in keep_ids}), dtype=arr.dtype)
+        return np.where(np.isin(arr, keep), arr, 0)
+
     def _cell_focus(ids=None):
         """Mirror the nucleus focus on the whole-cell layer. After pairing a
         cell carries its nucleus' track_id, so the same IDs select it.
@@ -165,7 +202,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         if L.show_selected_label:
             L.selected_label = int(ids[0])
         if many:
-            xray = np.where(np.isin(L.data, list(ids)), L.data, 0)
+            xray = _lazy_xray(L.data, ids)
             if _CELL_XRAY in viewer.layers:
                 viewer.layers[_CELL_XRAY].data = xray
                 viewer.layers[_CELL_XRAY].visible = True
@@ -227,9 +264,10 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         # ponytail: relinks the whole movie on every edit (~6 s for 150 frames of
         # 1024x1024, 200 cells); relink only the edited frames if that lags.
         new, links, orphans, maps = cells_mod.link_cells(
-            state.mask, data, mf, cells_mod.manual_links(state.df))
+            state.mask, data, mf, cells_mod.manual_links(state.df), in_place=True)
         state.df = cells_mod.apply_links(state.df, links)
-        data[...] = new
+        if new is not data:
+            data[...] = new
         L.refresh()
 
         def _undo():
@@ -452,7 +490,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             fam_ids = [int(t) for t in fam]
             labels_layer.show_selected_label = False
             labels_layer.visible = False
-            xray = np.where(np.isin(labels_layer.data, fam_ids), labels_layer.data, 0)
+            xray = _lazy_xray(labels_layer.data, fam_ids)
             if LAYER_XRAY in viewer.layers:
                 viewer.layers[LAYER_XRAY].data = xray
                 viewer.layers[LAYER_XRAY].visible = True
@@ -478,7 +516,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                            [COL_TRACK].dropna().astype(int).unique())
                 dv = dv[dv[COL_TRACK].isin(ids)]
                 labels_layer.visible = False
-                xray = np.where(np.isin(labels_layer.data, ids), labels_layer.data, 0)
+                xray = _lazy_xray(labels_layer.data, ids)
                 if LAYER_XRAY in viewer.layers:
                     viewer.layers[LAYER_XRAY].data = xray
                     viewer.layers[LAYER_XRAY].visible = True
@@ -1364,19 +1402,18 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             return
         show_info(f"Recording cell {a}...")
         window = 50
-        frames = []
-        for _, row in cell.iterrows():
-            f = int(row[COL_FRAME]); cx, cy = int(row[COL_X]), int(row[COL_Y])
-            img = images[f]; mask = state.mask[f]
-            y1, y2 = max(0, cy - window), min(img.shape[0], cy + window)
-            x1, x2 = max(0, cx - window), min(img.shape[1], cx + window)
-            ci = img[y1:y2, x1:x2]; cm_ = mask[y1:y2, x1:x2]
-            lo, hi = ci.min(), ci.max()
-            norm = ((ci - lo) / (hi - lo) * 255).astype(np.uint8) if hi > lo else np.zeros_like(ci, np.uint8)
-            rgb = np.stack([norm, norm, norm], axis=-1)
-            rgb[cm_ == a] = [0, 255, 255]
-            frames.append(rgb)
-        imageio.mimsave(path, frames, fps=10)
+        with imageio.get_writer(path, fps=10) as writer:
+            for _, row in cell.iterrows():
+                f = int(row[COL_FRAME]); cx, cy = int(row[COL_X]), int(row[COL_Y])
+                img = images[f]; mask = state.mask[f]
+                y1, y2 = max(0, cy - window), min(img.shape[0], cy + window)
+                x1, x2 = max(0, cx - window), min(img.shape[1], cx + window)
+                ci = img[y1:y2, x1:x2]; cm_ = mask[y1:y2, x1:x2]
+                lo, hi = ci.min(), ci.max()
+                norm = ((ci - lo) / (hi - lo) * 255).astype(np.uint8) if hi > lo else np.zeros_like(ci, np.uint8)
+                rgb = np.stack([norm, norm, norm], axis=-1)
+                rgb[cm_ == a] = [0, 255, 255]
+                writer.append_data(rgb)
         show_info(f"Video saved: {path}")
 
     @btn_export_video.clicked.connect
@@ -1390,13 +1427,14 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         if not path:
             return
         show_info("Recording canvas; do not touch the mouse...")
-        frames = []
         original = viewer.dims.current_step
-        for f in range(images.shape[0]):
-            viewer.dims.current_step = (f, 0, 0)
-            frames.append(viewer.screenshot(canvas_only=True, flash=False))
-        viewer.dims.current_step = original
-        imageio.mimsave(path, frames, fps=10)
+        try:
+            with imageio.get_writer(path, fps=10) as writer:
+                for f in range(images.shape[0]):
+                    viewer.dims.current_step = (f, 0, 0)
+                    writer.append_data(viewer.screenshot(canvas_only=True, flash=False))
+        finally:
+            viewer.dims.current_step = original
         show_info("Presentation exported.")
 
     @btn_export_ctc.clicked.connect
@@ -1700,13 +1738,13 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             if os.path.isdir(path):
                 saved_file = base + "_stack.tif"
                 dest = os.path.join(work_dir, saved_file)
-                arr = io_adapters.build_stack_from_folder(path, dest)
+                arr = io_adapters.build_stack_from_folder(path, dest, lazy=True)
             else:
                 saved_file = os.path.basename(path)
                 dest = os.path.join(work_dir, saved_file)
                 if os.path.abspath(path) != os.path.abspath(dest):
                     shutil.copy2(path, dest)
-                arr = tifffile.imread(dest)
+                arr = _dio.lazy_imread(dest)
         except Exception as exc:
             return show_error(f"Could not load channel: {exc}")
 
@@ -2101,11 +2139,12 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                             f"mask was built on have no file in this folder "
                             f"(e.g. {missing[0]}). Wrong folder, or a different "
                             f"naming convention.")
-                    arr = io_adapters.build_stack_from_files(chosen, dest)
+                    arr = io_adapters.build_stack_from_files(chosen, dest, lazy=True)
                     picked_note = (f"\nMatched by filename against {ref_from}: "
                                    f"kept {len(chosen)} of {len(files)} frames.")
             else:
-                arr = tifffile.imread(path)
+                from . import data_io as _dio_raw
+                arr = _dio_raw.lazy_imread(path)
         except Exception as exc:
             return show_error(f"Could not read the raw source: {exc}")
 
@@ -2494,6 +2533,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     btn_stats_division = PushButton(text="Division events over time")
     btn_stats_msd = PushButton(text="Mean squared displacement (MSD)")
     btn_stats_export = PushButton(text="Export per-track summary (CSV)")
+    btn_stats_export_frame = PushButton(text="Export per-frame colony summary (CSV)")
 
     # --- Survival, genealogy & event-aligned analyses ---
     km_event_cb = ComboBox(label="Survival event:",
@@ -2849,6 +2889,25 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         s.to_csv(path, index=False)
         show_info(f"Summary exported: {path}")
 
+    @btn_stats_export_frame.clicked.connect
+    def _s_export_frame():
+        d = stats_df()
+        feat = exports.features_table(
+            d, state.mask, pixel_size=pixel_size_input.value,
+            frame_interval=frame_interval_input.value,
+            extra_tables=list(extra_feature_tables) or None,
+            time_table=time_axis["table"])
+        fs = exports.frame_summary_table(feat, df=d, time_table=time_axis["table"])
+        if fs.empty:
+            return show_error("No valid frames to export.")
+        path, _ = QFileDialog.getSaveFileName(
+            None, "Export per-frame colony summary",
+            "colony_frame_summary.csv", "CSV Files (*.csv)")
+        if not path:
+            return
+        fs.to_csv(path, index=False)
+        show_info(f"Per-frame colony summary exported ({len(fs)} frames): {path}")
+
     @btn_gradient.clicked.connect
     def _gradient():
         try:
@@ -3137,7 +3196,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                   btn_stats_lifetime, btn_stats_migration,
                   btn_stats_motility, btn_stats_area, btn_stats_growth,
                   btn_stats_outcomes, btn_stats_division, btn_stats_msd,
-                  btn_stats_export]),
+                  btn_stats_export, btn_stats_export_frame]),
         _section("SURVIVAL, GENEALOGY & EVENTS",
                  [km_event_cb, btn_stats_km, btn_stats_cif, btn_stats_imt,
                   btn_stats_sisters, ev_align_event_cb, ev_align_col_cb,

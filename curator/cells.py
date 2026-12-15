@@ -109,8 +109,12 @@ def link_frame(nuc_plane, cell_plane, min_frac=0.5, manual=None):
     return links, orphans, old, new
 
 
-def link_cells(nuc_stack, cell_stack, min_frac=0.5, manual=None):
+def link_cells(nuc_stack, cell_stack, min_frac=0.5, manual=None, in_place=False):
     """``link_frame`` over the movie. ``manual``: {(frame, track_id): cell label}.
+
+    With ``in_place=True`` and a writable ``uint32`` ``cell_stack``, relabels
+    frame-by-frame directly into ``cell_stack`` instead of allocating a second
+    full-size ``uint32`` stack.
 
     Returns ``(relab, links, orphans, maps)``: the relabelled cell stack; links
     (frame, track_id, cell_label, pair_status, n_nuclei); orphans (frame,
@@ -119,7 +123,9 @@ def link_cells(nuc_stack, cell_stack, min_frac=0.5, manual=None):
     by_f = {}
     for (f, n), c in (manual or {}).items():
         by_f.setdefault(int(f), {})[int(n)] = int(c)
-    relab = np.zeros(np.shape(cell_stack), dtype=np.uint32)
+    can_inplace = (in_place and isinstance(cell_stack, np.ndarray)
+                   and cell_stack.dtype == np.uint32 and cell_stack.flags.writeable)
+    relab = cell_stack if can_inplace else np.zeros(np.shape(cell_stack), dtype=np.uint32)
     rows, orows, maps = [], [], []
     for f in range(len(cell_stack)):
         plane = np.asarray(cell_stack[f])

@@ -529,11 +529,19 @@ def haralick_features(channel_stack, mask, channel_name="ch", levels=16,
     cols = ["frame", "track_id"] + [f"{channel_name}_hara_{c}" for c in _HARA_COLS]
     if channel_stack is None or mask is None:
         return pd.DataFrame(columns=cols)
-    ch_all = channel_stack.astype(float)
-    if subtract_background:
-        corrected = np.empty_like(ch_all)
-        for f in range(ch_all.shape[0]):
-            plane, lab = ch_all[f], mask[f]
+
+    # Process frame-by-frame instead of copying the entire 3-D stack twice into
+    # float64 (which used 16 bytes/pixel = ~13 GB on a 200f x 2048^2 movie).
+    # Pass 1 computes per-frame backgrounds and collects ONLY the nuclear
+    # pixels needed for the exact global 1st/99th-percentile range.
+    T = mask.shape[0]
+    bgs = np.zeros(T, dtype=float)
+    need_range = (vmin is None or vmax is None)
+    inside_parts = []
+    for f in range(T):
+        lab = np.asarray(mask[f])
+        plane = np.asarray(channel_stack[f], dtype=float)
+        if subtract_background:
             if background_mode == "image_min":
                 bg = background_image_min(plane)
             elif background_mode == "non_cell_median":
@@ -541,20 +549,33 @@ def haralick_features(channel_stack, mask, channel_name="ch", levels=16,
             else:
                 bg, _ = background_far_from_cells(plane, lab,
                                                   dilate_px=background_dilate)
-            corrected[f] = np.clip(plane - bg, 0, None)
-        ch_all = corrected
-    if vmin is None or vmax is None:
-        inside = ch_all[mask > 0]
-        if inside.size:
+            bgs[f] = bg
+            if need_range:
+                nuc_px = plane[lab > 0]
+                if nuc_px.size:
+                    inside_parts.append(np.clip(nuc_px - bg, 0.0, None))
+        elif need_range:
+            nuc_px = plane[lab > 0]
+            if nuc_px.size:
+                inside_parts.append(nuc_px)
+
+    if need_range:
+        if inside_parts:
+            inside = np.concatenate(inside_parts)
             vmin = float(np.percentile(inside, 1)) if vmin is None else vmin
             vmax = float(np.percentile(inside, 99)) if vmax is None else vmax
         else:
             vmin, vmax = 0.0, 1.0
+        del inside_parts
+
     rows = []
-    for f in range(mask.shape[0]):
-        lab = mask[f]
+    for f in range(T):
+        lab = np.asarray(mask[f])
+        plane = np.asarray(channel_stack[f], dtype=float)
+        if subtract_background:
+            plane = np.clip(plane - bgs[f], 0.0, None)
         # _quantize returns 1..levels-1 (bin 0 is the background sentinel).
-        q = _quantize(ch_all[f], vmin, vmax, levels)
+        q = _quantize(plane, vmin, vmax, levels)
         for tid, (y0, y1, x0, x1) in label_bboxes(lab).items():
             nuc_c = (np.asarray(lab[y0:y1, x0:x1]) == int(tid))
             hd = _glcm_row(q[y0:y1, x0:x1], nuc_c, levels)

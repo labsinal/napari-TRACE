@@ -40,6 +40,12 @@ class OpResult:
         return self.ok
 
 
+def _frames_with_label(mask: np.ndarray, label: int) -> list[int]:
+    """Frame indices whose 2-D mask plane contains ``label`` (avoids full-stack undo)."""
+    val = int(label)
+    return [f for f in range(mask.shape[0]) if (mask[f] == val).any()]
+
+
 def _treatment_label(frame, treatment_config):
     from .treatment import treatment_for_frame
     return treatment_for_frame(int(frame), treatment_config)
@@ -263,8 +269,11 @@ def merge(state, a, b):
                                 df.loc[df[COL_PARENT] == int(mother), COL_TRACK]
                                 .dropna().astype(int).unique() if int(t) != int(a)})
 
-    state.save_state(full=True, label="merge")          # touches all frames
-    state.mask[state.mask == a] = b
+    touched = _frames_with_label(state.mask, a)
+    state.save_state(frames=touched, label="merge")
+    for f in touched:
+        plane = state.mask[f]
+        plane[plane == a] = b
 
     if mother_daughter:
         df.loc[df[COL_TRACK] == a, [COL_TRACK, COL_CLABEL]] = b
@@ -361,9 +370,12 @@ def swap_local(state, a, b, frame):
 def relabel_new(state, a):
     if a == 0:
         return OpResult(False, "Select the mask in [A].")
-    state.save_state(full=True, label="relabel new")
+    touched = _frames_with_label(state.mask, a)
+    state.save_state(frames=touched, label="relabel new")
     new_id = state.reserve_id()
-    state.mask[state.mask == a] = new_id
+    for f in touched:
+        plane = state.mask[f]
+        plane[plane == a] = new_id
     df = state.df
     df.loc[df[COL_TRACK] == a, [COL_TRACK, COL_CLABEL]] = new_id
     df.loc[df[COL_TRACK] == new_id, COL_OUTCOME] = ""
@@ -389,8 +401,11 @@ def delete_here(state, a, frame):
 def delete_track(state, a):
     if a == 0:
         return OpResult(False, "Select ID in [A] to exterminate the track.")
-    state.save_state(full=True, label="exterminate track")
-    state.mask[state.mask == a] = 0
+    touched = _frames_with_label(state.mask, a)
+    state.save_state(frames=touched, label="exterminate track")
+    for f in touched:
+        plane = state.mask[f]
+        plane[plane == a] = 0
     df = state.df
     df = df[df[COL_TRACK] != a]
     df.loc[df[COL_PARENT] == a, COL_PARENT] = -1

@@ -27,13 +27,21 @@ def _find_export_csv(folder: str, kind: str = "summary", validated: bool = False
         return folder
     exp_dir = os.path.join(folder, "exports")
     suffix = f"_{kind}_validated.csv" if validated else f"_{kind}.csv"
-    candidates = sorted(glob.glob(os.path.join(exp_dir, f"*{suffix}")))
+
+    def _filter(paths):
+        # ``*_frame_summary.csv`` also ends with ``_summary.csv``: keep them distinct.
+        if kind == "summary":
+            return [p for p in paths if not os.path.basename(p).endswith(
+                ("_frame_summary.csv", "_frame_summary_validated.csv"))]
+        return paths
+
+    candidates = _filter(sorted(glob.glob(os.path.join(exp_dir, f"*{suffix}"))))
     if not candidates and validated:
         # Fallback if validated subset wasn't requested/present
-        candidates = sorted(glob.glob(os.path.join(exp_dir, f"*_{kind}.csv")))
+        candidates = _filter(sorted(glob.glob(os.path.join(exp_dir, f"*_{kind}.csv"))))
     if not candidates:
         # Also search the folder root directly
-        candidates = sorted(glob.glob(os.path.join(folder, f"*{suffix}")))
+        candidates = _filter(sorted(glob.glob(os.path.join(folder, f"*{suffix}"))))
     return candidates[0] if candidates else None
 
 

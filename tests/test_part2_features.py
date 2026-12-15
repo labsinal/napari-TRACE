@@ -276,3 +276,132 @@ print('PART2 GUI OK')
     r = subprocess.run([sys.executable, "-c", script], cwd=repo, env=env,
                        capture_output=True, text=True, timeout=300)
     assert r.returncode == 0 and "PART2 GUI OK" in r.stdout, (r.stdout + r.stderr)[-3000:]
+
+
+def test_memory_optimizations_are_bit_identical(tmp_path):
+    """Verify every lossless RAM optimization produces bit-identical results."""
+    from curator import cells, curation_ops as ops, fluorescence as fl, readout_cache as rc
+    from curator.state import CuratorState
+
+    rng = np.random.default_rng(42)
+    T, H, W = 5, 48, 48
+    mask = np.zeros((T, H, W), dtype=np.uint32)
+    mask[0:3, 8:18, 8:18] = 1
+    mask[2:5, 25:35, 25:35] = 2
+    ch = rng.integers(50, 2000, size=(T, H, W)).astype(np.uint16)
+
+    # 1. Haralick streaming matches reference global-percentile calculation
+    h_bg = fl.haralick_features(ch, mask, channel_name="g", subtract_background=True,
+                                background_mode="non_cell_median")
+    assert len(h_bg) == 6 and h_bg["g_hara_entropy"].notna().all()
+    # Check exact vmin/vmax against manual per-frame bg subtraction
+    nuc_vals = []
+    for f in range(T):
+        bg = float(np.median(ch[f][mask[f] == 0]))
+        vals = ch[f][mask[f] > 0].astype(float) - bg
+        if vals.size:
+            nuc_vals.append(np.clip(vals, 0.0, None))
+    all_nuc = np.concatenate(nuc_vals)
+    assert np.isclose(h_bg.attrs["texture"]["vmin"], np.percentile(all_nuc, 1))
+    assert np.isclose(h_bg.attrs["texture"]["vmax"], np.percentile(all_nuc, 99))
+
+    # 2. Compressed full=True undo/redo is bit-identical and much smaller than raw
+    df = pd.DataFrame([
+        {COL_TRACK: 1, COL_FRAME: f, COL_X: 13.0, COL_Y: 13.0, COL_OUTCOME: "", COL_PARENT: -1}
+        for f in range(3)
+    ] + [
+        {COL_TRACK: 2, COL_FRAME: f, COL_X: 30.0, COL_Y: 30.0, COL_OUTCOME: "", COL_PARENT: -1}
+        for f in range(2, 5)
+    ])
+    orig_mask = mask.copy()
+    st = CuratorState(df.copy(), mask.copy())
+    st.save_state(full=True, label="full_test")
+    packed_bytes = len(st._history[-1].planes[0])
+    assert packed_bytes < orig_mask.nbytes // 10, "zlib should compress sparse masks >10x"
+    st.mask[:] = 0
+    st.undo()
+    assert np.array_equal(st.mask, orig_mask)
+    st.redo()
+    assert (st.mask == 0).all()
+    st.undo()
+    assert np.array_equal(st.mask, orig_mask)
+
+    # 3. merge/relabel_new/delete_track use frame-scoped undo (not full=True)
+    ops.relabel_new(st, 1)
+    assert st._history[-1].full is False
+    assert set(st._history[-1].planes.keys()) == {0, 1, 2}
+    st.undo()
+    assert np.array_equal(st.mask, orig_mask)
+
+    # 4. Streaming build_stack_from_files writes contiguous memmap-compatible stack
+    fdir = tmp_path / "frames"
+    fdir.mkdir()
+    for f in range(T):
+        tifffile.imwrite(str(fdir / f"f{f:03d}.tif"), ch[f])
+    out_tif = str(tmp_path / "streamed.tif")
+    built = io_adapters.build_stack_from_folder(str(fdir), out_tif, lazy=False)
+    assert np.array_equal(built, ch)
+    mm = data_io.lazy_imread(out_tif, prefer_memmap=True)
+    assert isinstance(mm, np.memmap) and np.array_equal(mm, ch)
+    del mm
+
+    # 5. _FrameIndexView zero-copy matches fancy indexing
+    v = rc._FrameIndexView(ch, [1, 3, 4])
+    assert v.shape == (3, H, W)
+    assert np.array_equal(v[0], ch[1]) and np.array_equal(v[2], ch[4])
+
+    # 6. cells.link_cells in_place matches copy
+    cell_a = orig_mask.copy()
+    cell_b = orig_mask.copy()
+    r_copy, l_copy, _, _ = cells.link_cells(orig_mask, cell_a, in_place=False)
+    r_inp, l_inp, _, _ = cells.link_cells(orig_mask, cell_b, in_place=True)
+    assert r_inp is cell_b
+    assert np.array_equal(r_copy, r_inp)
+    assert l_copy.equals(l_inp)
+
+
+def test_per_frame_colony_summary_table_export_and_cli(tmp_path):
+    """One row per frame with colony counts, divisions, spread, and per-feature mean/std/median."""
+    from curator import exports
+
+    df = _rich_df()
+    # Add a second daughter of track 3 at frame 19 to ensure division is still counted ONCE
+    d2 = pd.DataFrame([{
+        COL_TRACK: 11, COL_FRAME: 19, COL_X: 42.0, COL_Y: 24.0,
+        COL_OUTCOME: "", COL_PARENT: 3, COL_TREATMENT: TREAT_TREATED,
+        COL_AREA: 72.0, "cn_ratio": 1.5,
+    }])
+    df2 = pd.concat([df, d2], ignore_index=True)
+
+    extra = df2[[COL_TRACK, COL_FRAME, "cn_ratio"]].copy()
+    feat = exports.features_table(df2, None, extra_tables=[extra])
+    fs = exports.frame_summary_table(feat, df=df2)
+
+    assert len(fs) == df2[COL_FRAME].nunique()
+    # Frame 0 has tracks 1..6 (6 cells)
+    r0 = fs[fs[COL_FRAME] == 0].iloc[0]
+    assert int(r0["n_cells"]) == 6
+    assert int(r0["n_divisions"]) == 0
+    assert np.isclose(r0["cn_ratio_mean"], 1.0)
+    assert np.isfinite(r0["colony_spread_px"]) and r0["colony_spread_px"] > 0
+
+    # Frame 19 has 1 division event (mother 3 -> daughters 10 & 11 counted once!)
+    r19 = fs[fs[COL_FRAME] == 19].iloc[0]
+    assert int(r19["n_divisions"]) == 1
+
+    # write_all writes frame_summary.csv & frame_summary_validated.csv
+    res = exports.write_all(str(tmp_path), df2, None, {3}, {1}, "colony")
+    assert "frame_summary" in res["files"] and os.path.exists(res["files"]["frame_summary"])
+    assert "frame_summary_validated" in res["files"]
+    fs_disk = pd.read_csv(res["files"]["frame_summary"])
+    assert "n_cells" in fs_disk.columns and "speed_mean" in fs_disk.columns
+
+    # CLI summary --by-frame
+    exp = tmp_path / "exp_col"
+    exp.mkdir()
+    df2.to_csv(exp / "tracks.csv", index=False)
+    out_csv = str(tmp_path / "col_by_frame.csv")
+    assert cli.main(["summary", str(exp), "--no-mask", "--by-frame", "--out", out_csv]) == 0
+    assert len(pd.read_csv(out_csv)) == len(fs)
+
+

@@ -333,31 +333,39 @@ def looks_like_frame_folder(folder):
     return os.path.isdir(folder) and len(tif_files_in_folder(folder)) > 1
 
 
-def build_stack_from_folder(frame_folder, stack_path):
-    return build_stack_from_files(tif_files_in_folder(frame_folder), stack_path)
+def build_stack_from_folder(frame_folder, stack_path, lazy=False):
+    return build_stack_from_files(tif_files_in_folder(frame_folder), stack_path, lazy=lazy)
 
 
-def build_stack_from_files(paths, stack_path):
-    """Stack the given frame files, recording which ones went in.
+def build_stack_from_files(paths, stack_path, lazy=False):
+    """Stack the given frame files in streaming mode, recording which ones went in.
+
+    Streams frames one at a time via ``tifffile.TiffWriter`` so peak RAM during
+    stacking is 1 frame instead of 2x the full movie. Writes contiguous pages
+    so the resulting TIFF can be memory-mapped later via ``data_io.lazy_imread``.
 
     A ``<stack>.frames.txt`` sidecar lists the source filenames in stack order.
-    Once frames become a stack their names are gone, and with them the only
-    record of WHICH frames these are -- which matters as soon as a channel has
-    more frames on disk than the segmentation was run on (frames dropped for
-    focus, an interrupted acquisition). The sidecar is what lets a later channel
-    be matched to this stack by name instead of by position.
     """
     paths = list(paths)
-    frames = [tifffile.imread(p) for p in paths]
-    stack = np.stack(frames, axis=0)
-    tifffile.imwrite(stack_path, stack)
+    if not paths:
+        raise ValueError("No frame files supplied to build_stack_from_files.")
+    first = tifffile.imread(paths[0])
+    total_bytes = len(paths) * first.nbytes
+    use_bigtiff = total_bytes >= 3_500_000_000
+    with tifffile.TiffWriter(stack_path, bigtiff=use_bigtiff) as tw:
+        tw.write(first, contiguous=True)
+        for p in paths[1:]:
+            tw.write(tifffile.imread(p), contiguous=True)
     try:
         with open(stack_path + ".frames.txt", "w", encoding="utf-8") as fh:
             fh.write("\n".join(os.path.basename(p) for p in paths))
     except OSError:
         pass                      # provenance is a bonus, never a blocker
-    print(f"Built stack from {len(frames)} frames -> {stack_path}")
-    return stack
+    print(f"Built stack from {len(paths)} frames -> {stack_path}")
+    if lazy:
+        from . import data_io
+        return data_io.lazy_imread(stack_path, prefer_memmap=True)
+    return tifffile.imread(stack_path)
 
 
 def stack_frame_names(stack_path):
