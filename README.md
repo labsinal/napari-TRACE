@@ -34,6 +34,7 @@ validate that accepted batch with a random sample and an empirical error rate.
 - [Recommended first-time workflow](#recommended-first-time-workflow)
 - [Headless CLI & batch workflows](#headless-cli--batch-workflows)
 - [Known limitations](#known-limitations)
+- [Changes in 0.14.1](#changes-in-0141)
 - [Changes in 0.14.0](#changes-in-0140)
 - [Changes in 0.13.8](#changes-in-0138)
 - [Changes in 0.13.7](#changes-in-0137)
@@ -1457,6 +1458,13 @@ napari-trace compare ./session_curator_A ./session_curator_B --frame-tol 2 --out
   prediction. This is intended (it prevents overshoot), but it means choosing
   "spline" does not guarantee a curved fill — the status message names the method
   actually used per fill.
+
+---
+
+## Changes in 0.14.1
+
+- **Linux Qt dock width fix:** long status lines and dropdown items no longer widen the Curation / Statistics dock panels sideways on Linux (`QSizePolicy.Ignored` horizontally on wrapping status labels and combo boxes in `curator/ui_sections.py`). No number changes.
+- **CI full git history:** GitHub Actions checkout now uses `fetch-depth: 0` so the regression comparison against `0.13.5` (`test_03_contiguous_tracks_unchanged`) runs on CI instead of skipping.
 
 ---
 
