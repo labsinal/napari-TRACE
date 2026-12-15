@@ -127,6 +127,55 @@ def adapt_ctc(track_txt_path: str) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def export_ctc(df: pd.DataFrame, out_dir: str,
+               mask: np.ndarray | None = None,
+               write_masks: bool = True) -> dict:
+    """Export curated tracking data in Cell Tracking Challenge (CTC) format.
+
+    Writes ``res_track.txt`` (one line ``L B E P`` per non-quarantined track,
+    sorted by label) and, when ``mask`` is provided and ``write_masks`` is True,
+    per-frame 2-D TIFFs ``mask000.tif``, ``mask001.tif``, ... with quarantined
+    labels zeroed out.
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    d = df.dropna(subset=[COL_TRACK, COL_FRAME]).copy()
+    d[COL_TRACK] = d[COL_TRACK].astype(int)
+    d[COL_FRAME] = d[COL_FRAME].astype(int)
+    d = d[(d[COL_TRACK] > 0) & (~d[COL_TRACK].map(config.is_quarantined_id))]
+    present = set(d[COL_TRACK].unique().tolist())
+
+    lines = []
+    for tid, g in d.groupby(COL_TRACK):
+        begin = int(g[COL_FRAME].min())
+        end = int(g[COL_FRAME].max())
+        parent = 0
+        if COL_PARENT in g.columns:
+            ps = g.loc[g[COL_PARENT] > 0, COL_PARENT]
+            if not ps.empty and int(ps.iloc[0]) in present:
+                parent = int(ps.iloc[0])
+        lines.append(f"{int(tid)} {begin} {end} {parent}")
+
+    txt_path = os.path.join(out_dir, "res_track.txt")
+    tmp = txt_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + ("\n" if lines else ""))
+    os.replace(tmp, txt_path)
+
+    n_masks = 0
+    if mask is not None and write_masks:
+        T = mask.shape[0]
+        width = max(3, len(str(max(T - 1, 0))))
+        max_id = max(present) if present else 0
+        out_dtype = np.uint16 if max_id < 65535 else np.uint32
+        for f in range(T):
+            plane = np.asarray(mask[f])
+            clean = np.where((plane > 0) & (plane < config.NORMAL_ID_MAX),
+                             plane, 0).astype(out_dtype)
+            tifffile.imwrite(os.path.join(out_dir, f"mask{f:0{width}d}.tif"), clean)
+            n_masks += 1
+    return {"res_track": txt_path, "n_tracks": len(lines), "n_masks": n_masks}
+
+
 def load_table_any(csv_path: str, column_map: dict | None = None) -> pd.DataFrame:
     """Load a tracking table from any supported format onto the internal schema.
 

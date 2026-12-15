@@ -85,8 +85,12 @@ def subset_tracks(df, track_ids):
 def features_table(df, mask, pixel_size=1.0, frame_interval=1.0,
                    channels=None, ring_opts=None, texture=True,
                    extra_tables=None, time_table=None, cell_mask=None, cell_links=None,
-                   cache_prefix=None):
+                   cache_prefix=None, morphometry=None):
     """One row per (track, frame): morphometry + per-step migration.
+
+    ``morphometry`` is an already computed ``analysis.nuclear_morphometry(mask)``
+    table; SAVE ALL passes it so the (slow) shape measurement runs once for the
+    features, windows and summary tables instead of three times.
 
     ``cache_prefix`` (a path prefix, e.g. ``exports/<base>``) caches each marked
     channel's features per frame in ``<prefix>_<channel>_measure_cache.csv`` so
@@ -152,7 +156,8 @@ def features_table(df, mask, pixel_size=1.0, frame_interval=1.0,
 
     # Nuclear morphometry merged from the mask.
     if mask is not None:
-        nm = analysis.nuclear_morphometry(mask)
+        nm = (morphometry.copy() if morphometry is not None
+              else analysis.nuclear_morphometry(mask))
         if not nm.empty:
             nm = nm.rename(columns={"track_id": COL_TRACK, "frame": COL_FRAME})
             out = out.merge(nm, on=[COL_TRACK, COL_FRAME], how="left")
@@ -278,7 +283,7 @@ def _first_last_finite(v):
 
 
 def windows_table(df, mask, window=7, pixel_size=1.0, frame_interval=1.0,
-                  feats=None, time_table=None):
+                  feats=None, time_table=None, morphometry=None):
     """Sliding-window (per-frame) accumulated table, one row per (track, frame).
 
     For every frame the metrics are accumulated over a window of ``window``
@@ -293,7 +298,7 @@ def windows_table(df, mask, window=7, pixel_size=1.0, frame_interval=1.0,
     half = max(1, window // 2)
     feats = feats or _FEATURE_COLS
     base = features_table(df, mask, pixel_size, frame_interval,
-                          time_table=time_table)
+                          time_table=time_table, morphometry=morphometry)
     if base is None or base.empty:
         return pd.DataFrame()
     t_of = None
@@ -372,11 +377,20 @@ def _atomic_csv(frame, path):
     return path
 
 
+def _atomic_parquet(frame, path):
+    if frame is None:
+        return None
+    tmp = path + ".tmp"
+    frame.to_parquet(tmp, index=False)
+    os.replace(tmp, path)
+    return path
+
+
 def write_all(work_dir, df, mask, reviewed_roots, validated_cells, base_name,
               window=7, pixel_size=1.0, frame_interval=1.0,
               channels=None, ring_opts=None, extra_tables=None,
               time_table=None, provenance=None, cell_mask=None, cell_links=None,
-              cache=False):
+              cache=False, parquet=False):
     """Write every derived table (full + validated) into ``work_dir/exports``.
 
     Returns a dict of {key: path} for the files written and the count of
@@ -393,16 +407,30 @@ def write_all(work_dir, df, mask, reviewed_roots, validated_cells, base_name,
 
     valid_ids = validated_track_ids(df, reviewed_roots, validated_cells)
 
+    # The nuclear shape measurement is the slowest uncached part of the save;
+    # compute it once (incrementally per frame when cache=True) and share it
+    # between features, windows and summary.
+    morph = None
+    if mask is not None:
+        if cache:
+            from . import readout_cache
+            morph, _ = readout_cache.morphometry_readout(
+                os.path.join(out_dir, f"{base_name}_morphometry_cache.csv"), mask)
+        else:
+            morph = analysis.nuclear_morphometry(mask)
+
     features = features_table(df, mask, pixel_size, frame_interval,
                               channels=channels, ring_opts=ring_opts,
                               extra_tables=extra_tables, time_table=time_table,
                               cell_mask=cell_mask, cell_links=cell_links,
                               cache_prefix=(os.path.join(out_dir, base_name)
-                                            if cache else None))
+                                            if cache else None),
+                              morphometry=morph)
     windows = windows_table(df, mask, window, pixel_size, frame_interval,
-                            time_table=time_table)
+                            time_table=time_table, morphometry=morph)
     summary = analysis.compute_track_summary(df, mask, pixel_size, frame_interval,
-                                             time_table=time_table)
+                                             time_table=time_table,
+                                             morphometry=morph)
     validated_main = subset_tracks(df, valid_ids)
 
     def p(name):
@@ -419,6 +447,13 @@ def write_all(work_dir, df, mask, reviewed_roots, validated_cells, base_name,
     written["summary"] = _atomic_csv(summary, p("summary"))
     written["summary_validated"] = _atomic_csv(
         subset_tracks(summary, valid_ids), p("summary_validated"))
+
+    if parquet:
+        def pq(name):
+            return os.path.join(out_dir, f"{base_name}_{name}.parquet")
+        written["features_parquet"] = _atomic_parquet(features, pq("features"))
+        written["windows_parquet"] = _atomic_parquet(windows, pq("windows"))
+        written["summary_parquet"] = _atomic_parquet(summary, pq("summary"))
 
     if channels and features is not None and not features.empty:
         chan_cols = [c for c in features.columns

@@ -167,6 +167,29 @@ def compartment_masks_ellipse(label_plane, track_id, dilation=RING_DILATION_DEFA
     return out
 
 
+def label_bboxes(label_plane):
+    """{label: (y0, y1, x0, x1)} (half-open) for every label > 0 of a 2-D plane.
+
+    Built from the non-zero pixels, so it costs one pass over the plane and does
+    not allocate by the largest label VALUE (unlike ``ndi.find_objects``, which
+    would allocate a list of 1e9 entries for one quarantined label).
+    """
+    lab = np.asarray(label_plane)
+    ys, xs = np.nonzero(lab)
+    if ys.size == 0:
+        return {}
+    vals = lab[ys, xs]
+    order = np.argsort(vals, kind="stable")
+    vals, ys, xs = vals[order], ys[order], xs[order]
+    starts = np.flatnonzero(np.r_[True, vals[1:] != vals[:-1]])
+    y0 = np.minimum.reduceat(ys, starts)
+    y1 = np.maximum.reduceat(ys, starts) + 1
+    x0 = np.minimum.reduceat(xs, starts)
+    x1 = np.maximum.reduceat(xs, starts) + 1
+    return {int(v): (int(a), int(b), int(c), int(d))
+            for v, a, b, c, d in zip(vals[starts], y0, y1, x0, x1)}
+
+
 _COMPARTMENTS = ("nuc", "ring", "cell")
 _STATS = ("mean", "median", "sum", "min", "max", "std", "p90", "px")
 
@@ -281,8 +304,8 @@ def measure_intensity(channel_stack, mask, channel_name="ch",
     n = mask.shape[0]
     crowded = []
     for f in range(n):
-        lab = mask[f]
-        ch = channel_stack[f].astype(float)
+        lab = np.asarray(mask[f])
+        ch = np.asarray(channel_stack[f]).astype(float)
         if subtract_background:
             if background_roi is not None:
                 roi = (background_roi[f] if background_roi.ndim == 3
@@ -299,14 +322,33 @@ def measure_intensity(channel_stack, mask, channel_name="ch",
                 if free_frac < 0.02:
                     crowded.append(f)
             ch = np.clip(ch - bg, 0, None)
-        ids = np.unique(lab)
-        for tid in ids[ids > 0]:
-            m = mask_fn(lab, int(tid), dilation=dilation, gap=gap,
+        # Every compartment of a nucleus lies within a few pixels of it, so the
+        # masks are built on a padded crop around the nucleus instead of the
+        # whole frame (the dilations used to run on the full H x W plane once
+        # per cell). The pad covers everything the full-frame geometry can
+        # reach, so the pixels -- and the numbers -- are the same.
+        boxes = label_bboxes(lab)
+        cell_plane = cell_boxes = None
+        if cell_mask is not None:
+            cell_plane = np.asarray(cell_mask[f])
+            cell_boxes = label_bboxes(cell_plane)
+        H, W = lab.shape
+        base_pad = int(gap) + int(dilation) + max(int(neighbor_gap), 0) + 2
+        for tid, (y0, y1, x0, x1) in boxes.items():
+            pad = base_pad
+            if use_ellipse:
+                # the fitted ellipse's semi-major axis never exceeds the
+                # nucleus bounding-box diagonal
+                pad += int(np.ceil(np.hypot(y1 - y0, x1 - x0))) + 1
+            sy = slice(max(0, y0 - pad), min(H, y1 + pad))
+            sx = slice(max(0, x0 - pad), min(W, x1 + pad))
+            lab_c, ch_c = lab[sy, sx], ch[sy, sx]
+            m = mask_fn(lab_c, int(tid), dilation=dilation, gap=gap,
                         neighbor_gap=neighbor_gap)
             rec = {"frame": int(f), "track_id": int(tid)}
             per_comp = {}
             for c in _COMPARTMENTS:
-                st = _compartment_stats(ch[m[c]])
+                st = _compartment_stats(ch_c[m[c]])
                 per_comp[c] = st
                 for s in _STATS:
                     rec[f"{channel_name}_{c}_{s}"] = st[s]
@@ -319,9 +361,14 @@ def measure_intensity(channel_stack, mask, channel_name="ch",
             if cell_mask is not None:
                 c = (int(tid) if cell_links is None
                      else int(cell_links.get((int(f), int(tid)), 0)))
-                cyto = ((np.asarray(cell_mask[f]) == c) & (lab == 0) if c
-                        else np.zeros(lab.shape, bool))
-                st = _compartment_stats(ch[cyto])
+                cb = cell_boxes.get(c) if c else None
+                if cb is not None:
+                    cy, cx = slice(cb[0], cb[1]), slice(cb[2], cb[3])
+                    cyto = (cell_plane[cy, cx] == c) & (lab[cy, cx] == 0)
+                    vals = ch[cy, cx][cyto]
+                else:
+                    vals = ch[:0, :0].ravel()
+                st = _compartment_stats(vals)
                 for s in _STATS:
                     rec[f"{channel_name}_cytocell_{s}"] = st[s]
                 rec[f"{channel_name}_cn_ratio_cellmask"] = _ratio(st["median"], nuc_med)
@@ -508,12 +555,9 @@ def haralick_features(channel_stack, mask, channel_name="ch", levels=16,
         lab = mask[f]
         # _quantize returns 1..levels-1 (bin 0 is the background sentinel).
         q = _quantize(ch_all[f], vmin, vmax, levels)
-        ids = np.unique(lab)
-        for tid in ids[ids > 0]:
-            nuc = (lab == int(tid))
-            ys, xs = np.nonzero(nuc)
-            y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
-            hd = _glcm_row(q[y0:y1, x0:x1], nuc[y0:y1, x0:x1], levels)
+        for tid, (y0, y1, x0, x1) in label_bboxes(lab).items():
+            nuc_c = (np.asarray(lab[y0:y1, x0:x1]) == int(tid))
+            hd = _glcm_row(q[y0:y1, x0:x1], nuc_c, levels)
             rec = {"frame": int(f), "track_id": int(tid)}
             for c in _HARA_COLS:
                 rec[f"{channel_name}_hara_{c}"] = hd[c]
@@ -571,17 +615,20 @@ def lbp_features(channel_stack, mask, channel_name="ch"):
     n_bins = _LBP_P + 2
     rows = []
     for f in range(mask.shape[0]):
-        lab = mask[f]
+        lab = np.asarray(mask[f])
         codes = local_binary_pattern(channel_stack[f], _LBP_P, _LBP_R, "uniform")
-        ids = np.unique(lab)
-        for tid in ids[ids > 0]:
-            nuc = ndi.binary_erosion(lab == int(tid))
+        H, W = lab.shape
+        for tid, (y0, y1, x0, x1) in label_bboxes(lab).items():
+            # 1 px of margin is all a 1-iteration erosion can see
+            sy = slice(max(0, y0 - 1), min(H, y1 + 1))
+            sx = slice(max(0, x0 - 1), min(W, x1 + 1))
+            nuc = ndi.binary_erosion(lab[sy, sx] == int(tid))
             rec = {"frame": int(f), "track_id": int(tid)}
             if nuc.sum() < 8:
                 for c in _LBP_COLS:
                     rec[f"{channel_name}_lbp_{c}"] = np.nan
             else:
-                h, _ = np.histogram(codes[nuc], bins=n_bins, range=(0, n_bins),
+                h, _ = np.histogram(codes[sy, sx][nuc], bins=n_bins, range=(0, n_bins),
                                     density=True)
                 hs = h + 1e-12
                 rec[f"{channel_name}_lbp_localmax"] = float(h[0])

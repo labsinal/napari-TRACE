@@ -1,10 +1,12 @@
-napari[all]
-magicgui
-qtpy
-numpy
-pandas
-scikit-image
-scipy
-tifffile
-matplotlib
-imageio[ffmpeg]
+# Synchronized with pyproject.toml version bounds so `pip install -r requirements.txt`
+# reproduces the same tested environment as `pip install -e .`.
+napari[all]>=0.5,<0.6
+magicgui>=0.7,<0.11
+qtpy>=2.3
+imageio[ffmpeg]>=2.25
+numpy>=1.24
+pandas>=2.0
+scikit-image>=0.24,<0.26
+scipy>=1.10
+tifffile>=2023.1.1
+matplotlib>=3.5

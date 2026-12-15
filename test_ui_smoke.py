@@ -313,7 +313,7 @@ def main():
                              mask_path, work, treat.default_config(),
                              Thresholds(min_valid_frames=1), None)
     fresh = [cb for cb in _items_with("_cn_ratio") if id(cb) not in old_combos]
-    assert len(fresh) == 4, f"reopened session offers C/N in {len(fresh)} lists, not 4"
+    assert len(fresh) == 5, f"reopened session offers C/N in {len(fresh)} lists, not 5 (gradient, trajectory, custom X/Y, event-aligned)"
     assert _items_with("_nuc_median"), "reopened session lost the texture columns"
     rc.cn_readout, rc.texture_readout = _spy, _tspy
     _click("SAVE ALL")

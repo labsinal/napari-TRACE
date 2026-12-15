@@ -43,8 +43,8 @@ from .config import (
     MAX_ID_LABELS, MAX_TRACK_VERTICES, SHORT_TAIL_LENGTH,
     Thresholds,
 )
-from . import analysis, lineage, stats, curation_ops as ops, treatment as treat
-from . import fluorescence
+from . import analysis, biostats, lineage, stats, curation_ops as ops, treatment as treat
+from . import autosave, fluorescence, io_adapters
 from . import readout_cache as rc
 from . import cells as cells_mod
 from . import exports
@@ -621,11 +621,15 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     # would not be on the timeline.
     from napari.utils.key_bindings import bind_key as _bind_key
     undo_order = []
+    redo_order = []
+    dirty = {"flag": False}
     _snapshot = state.save_state
 
     def _save_state_on_timeline(*a, **k):
         _snapshot(*a, **k)
         undo_order.append(state)
+        redo_order.clear()
+        dirty["flag"] = True
     state.save_state = _save_state_on_timeline
 
     def do_undo(*_):
@@ -634,25 +638,48 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             if who is state:
                 if state.can_undo():          # older snapshots may have been capped
                     label = state.undo()
+                    redo_order.append(state)
+                    dirty["flag"] = True
                     update_visuals()
                     return show_info(f"Undone: {label} (Ctrl+Z).")
             else:
                 who.undo()
+                redo_order.clear()
+                dirty["flag"] = True
                 what = getattr(who, "undo_label", None) or f"brush edit on '{who.name}'"
                 return show_info(f"Undone: {what} (Ctrl+Z).")
         show_info("Nothing to undo.")
 
+    def do_redo(*_):
+        while redo_order:
+            who = redo_order.pop()
+            if who is state and state.can_redo():
+                label = state.redo()
+                undo_order.append(state)
+                dirty["flag"] = True
+                update_visuals()
+                return show_info(f"Redone: {label} (Ctrl+Y).")
+        show_info("Nothing to redo.")
+
     def _no_redo(*_):
         show_info("Redo is off on mask layers; repaint instead.")
 
+    def _on_paint(L):
+        undo_order.append(L)
+        redo_order.clear()
+        dirty["flag"] = True
+
     def _put_on_timeline(L):
-        L.events.paint.connect(lambda e, L=L: undo_order.append(L))
+        L.events.paint.connect(lambda e, L=L: _on_paint(L))
         _bind_key(L.keymap, "Control-Z", do_undo, overwrite=True)
+        _bind_key(L.keymap, "Control-Y", do_redo, overwrite=True)
         _bind_key(L.keymap, "Control-Shift-Z", _no_redo, overwrite=True)
 
     def _reset_timeline():
         """After a save/reload the arrays are new: old brush atoms are stale."""
         undo_order.clear()
+        redo_order.clear()
+        dirty["flag"] = False
         for L in (labels_layer, cell_mask["layer"]):
             if L is not None:
                 L._reset_history()   # ponytail: private napari API (0.5.6)
@@ -664,6 +691,34 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     @viewer.bind_key("Control-Z")
     def _undo_key(viewer):
         do_undo()
+
+    @viewer.bind_key("Control-Y")
+    def _redo_key(viewer):
+        do_redo()
+
+    # Periodic crash-recovery autosave (writes only when dirty, never touches
+    # original files, cleared automatically on SAVE ALL).
+    try:
+        from qtpy.QtCore import QTimer as _QTimer
+        _autosave_timer = _QTimer()
+        _autosave_timer.setInterval(120_000)
+
+        def _autosave_tick():
+            if dirty["flag"] and work_dir:
+                try:
+                    autosave.write_autosave(work_dir, state.df, csv_path)
+                    dirty["flag"] = False
+                except Exception:
+                    pass
+
+        _autosave_timer.timeout.connect(_autosave_tick)
+        _autosave_timer.start()
+        try:
+            viewer.window._qt_window.destroyed.connect(_autosave_timer.stop)
+        except Exception:
+            pass
+    except Exception:
+        _autosave_timer = None
 
     @viewer.mouse_drag_callbacks.append
     def on_click(viewer, event):
@@ -705,6 +760,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     btn_skip_single = PushButton(text="Jump to next cell without lineage  [,]")
     btn_shuffle = PushButton(text="Shuffle colors")
     btn_undo = PushButton(text="Undo  [Ctrl+Z]")
+    btn_redo = PushButton(text="Redo  [Ctrl+Y]")
     lbl_curation = Label(value="--- BASIC CURATION ---")
     btn_merge = PushButton(text="Merge [A] into [B]  [g]")
     btn_swap_future = PushButton(text="Swap / cut (from here onward)  [s]")
@@ -743,6 +799,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     btn_morph = PushButton(text="Detect segmentation errors")
     btn_export_cell = PushButton(text="Export cell [A] video")
     btn_export_video = PushButton(text="Export presentation")
+    btn_export_ctc = PushButton(text="Export CTC format...")
     btn_save = PushButton(text="SAVE ALL  [Ctrl+S]")
     save_backup_cb = CheckBox(text="Keep a backup of the previous files on save", value=True)
 
@@ -1036,6 +1093,10 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     def _u():
         do_undo(); clear_inputs()
 
+    @btn_redo.clicked.connect
+    def _r():
+        do_redo(); clear_inputs()
+
     @btn_shuffle.clicked.connect
     def _shuffle():
         import random
@@ -1296,6 +1357,19 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         imageio.mimsave(path, frames, fps=10)
         show_info("Presentation exported.")
 
+    @btn_export_ctc.clicked.connect
+    def _exp_ctc():
+        out_dir = QFileDialog.getExistingDirectory(
+            None, "Select folder for Cell Tracking Challenge (CTC) export", work_dir)
+        if not out_dir:
+            return
+        try:
+            res = io_adapters.export_ctc(state.df, out_dir, mask=state.mask)
+            audit.record("export_ctc", detail=f"{res['n_tracks']} tracks -> {out_dir}")
+            show_info(f"CTC exported: {res['n_tracks']} tracks, {res['n_masks']} masks -> {out_dir}")
+        except Exception as exc:
+            show_error(f"CTC export failed: {exc}")
+
     # ---- save (backup + unified anomaly filter) ----
     @btn_save.clicked.connect
     def on_save():
@@ -1423,6 +1497,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         labels_layer.data = state.mask
         state.clear_history()
         _reset_timeline()
+        autosave.clear_autosave(work_dir)
         update_visuals()
         viewer.dims.current_step = current
         show_info(f"Saved. Backup at: {bdir}" if bdir else "Saved (no backup).")
@@ -2111,6 +2186,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
 
     btn_erk = PushButton(text="Compute C/N ratio")
     btn_53bp1 = PushButton(text="Measure nuclear texture")
+    btn_foci = PushButton(text="Count nuclear foci (LoG)")
 
     # ---- fluorescence readouts, cached per frame next to their CSV in exports/
     # (readout_cache): a click or a save recomputes only the frames whose masks,
@@ -2251,6 +2327,25 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         _open_readout_plot("texture", f"{name}_nuc_median")
     btn_53bp1.clicked.connect(_dsb_53bp1)
 
+    def _count_foci():
+        name = nuc_channel.value
+        stack = _quant_stack_by_name(name)
+        if stack is None:
+            return show_error("Pick a valid Nucleus channel.")
+        show_info(_measure_note(name))
+        bg_mode = _background_mode_from_choice(bg_roi_layer.value)
+        tbl = biostats.count_nuclear_foci(stack, state.mask, channel_name=name,
+                                          background_mode=bg_mode)
+        if tbl is None or tbl.empty:
+            return show_error("No cells measured.")
+        out_dir, base = _exports_dir_and_base()
+        path = os.path.join(out_dir, f"{base}_{name}_foci.csv")
+        tbl.to_csv(path, index=False)
+        _set_readout(path, tbl)
+        show_info(f"Counted nuclear foci on '{name}' ({tbl['track_id'].nunique()} cells); "
+                  f"saved to {os.path.basename(path)} and added to next export.")
+    btn_foci.clicked.connect(_count_foci)
+
     def _refresh_readouts():
         """Bring every readout of the session up to date (changed frames only)."""
         for path, (kind, params) in list(readout_specs.items()):
@@ -2313,6 +2408,19 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     btn_stats_division = PushButton(text="Division events over time")
     btn_stats_msd = PushButton(text="Mean squared displacement (MSD)")
     btn_stats_export = PushButton(text="Export per-track summary (CSV)")
+
+    # --- Survival, genealogy & event-aligned analyses ---
+    km_event_cb = ComboBox(label="Survival event:",
+                           choices=[OUTCOME_DEATH, OUTCOME_MITOSIS,
+                                    OUTCOME_SENESCENCE, OUTCOME_EXIT])
+    btn_stats_km = PushButton(text="Kaplan-Meier survival")
+    btn_stats_imt = PushButton(text="Cell cycle (IMT) & generations")
+    btn_stats_sisters = PushButton(text="Sister-cell correlation")
+    ev_align_event_cb = ComboBox(label="Align t=0 to:",
+                                 choices=list(biostats.EVENT_CHOICES))
+    ev_align_col_cb = ComboBox(label="Aligned metric:",
+                               choices=["area_px", "nii", "circularity", "roundness", "aspect"])
+    btn_stats_ev_align = PushButton(text="Event-aligned trajectory")
 
     # ---- new: temporal-gradient boxplot ----
     lbl_gradient = Label(value="--- TEMPORAL GRADIENT ---")
@@ -2448,6 +2556,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         raw_numeric.extend(c for c in new if c not in raw_numeric)
         _extend(gradient_value, new)
         _extend(traj_y, new)
+        _extend(ev_align_col_cb, new)
         if custom_source.value == "per-frame table":
             _extend(custom_x, new)
             _extend(custom_y, new)
@@ -2519,6 +2628,57 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         if fig is None:
             return show_error("Tracks too short / no data for MSD.")
         stats.show(fig)
+
+    @btn_stats_km.clicked.connect
+    def _s_km():
+        ev = km_event_cb.value
+        ev_tuple = ((OUTCOME_DEATH, OUTCOME_DEATH_OR_SENESCENCE) if ev == OUTCOME_DEATH else
+                    (OUTCOME_SENESCENCE, OUTCOME_DEATH_OR_SENESCENCE) if ev == OUTCOME_SENESCENCE else
+                    (ev,))
+        try:
+            fig = biostats.kaplan_meier_figure(
+                stats_df(), event_outcomes=ev_tuple,
+                frame_interval=frame_interval_input.value,
+                time_table=time_axis["table"])
+            stats.show(fig)
+        except Exception as exc:
+            show_error(str(exc))
+
+    @btn_stats_imt.clicked.connect
+    def _s_imt():
+        try:
+            fig = biostats.imt_and_generation_figure(
+                stats_df(), summary=get_summary(),
+                frame_interval=frame_interval_input.value,
+                time_table=time_axis["table"])
+            stats.show(fig)
+        except Exception as exc:
+            show_error(str(exc))
+
+    @btn_stats_sisters.clicked.connect
+    def _s_sisters():
+        try:
+            fig = biostats.sister_correlation_figure(
+                stats_df(), summary=get_summary(),
+                frame_interval=frame_interval_input.value,
+                time_table=time_axis["table"])
+            stats.show(fig)
+        except Exception as exc:
+            show_error(str(exc))
+
+    @btn_stats_ev_align.clicked.connect
+    def _s_ev_align():
+        try:
+            fig = biostats.event_aligned_figure(
+                stats_df(), value_col=ev_align_col_cb.value,
+                event=ev_align_event_cb.value,
+                treatment_config=treatment_config,
+                frame_interval=frame_interval_input.value,
+                time_table=time_axis["table"],
+                mask=state.mask)
+            stats.show(fig)
+        except Exception as exc:
+            show_error(str(exc))
 
     @btn_stats_export.clicked.connect
     def _s_export():
@@ -2832,7 +2992,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
         _section("NAVIGATION & VIEW",
                  [btn_focus, btn_tracks, btn_lineage_focus, lineage_progress,
                   btn_lineage_reviewed, btn_next_unreviewed, btn_skip_single,
-                  btn_shuffle, btn_undo]),
+                  btn_shuffle, btn_undo, btn_redo]),
         _section("BASIC CURATION",
                  [btn_merge, btn_swap_future, btn_swap_local, btn_new_track,
                   btn_sync_frame, btn_sync_all, btn_harmonize, btn_delete,
@@ -2853,7 +3013,8 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                  collapsed=True),
         _section("DIAGNOSTICS & EXPORT",
                  [btn_diagnose, btn_triage, btn_relink, gap_method, btn_fill_gaps,
-                  btn_swaps, btn_morph, btn_export_cell, btn_export_video, save_backup_cb, btn_save],
+                  btn_swaps, btn_morph, btn_export_cell, btn_export_video,
+                  btn_export_ctc, save_backup_cb, btn_save],
                  collapsed=True),
     ]
     curation_host = QWidget()
@@ -2884,6 +3045,10 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                   btn_stats_motility, btn_stats_area, btn_stats_growth,
                   btn_stats_outcomes, btn_stats_division, btn_stats_msd,
                   btn_stats_export]),
+        _section("SURVIVAL, GENEALOGY & EVENTS",
+                 [km_event_cb, btn_stats_km, btn_stats_imt, btn_stats_sisters,
+                  ev_align_event_cb, ev_align_col_cb, btn_stats_ev_align],
+                 collapsed=True),
         _section("TEMPORAL GRADIENT",
                  [gradient_value, gradient_group, btn_gradient], collapsed=True),
         _section("TRAJECTORY PLOTS",
@@ -2899,7 +3064,7 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
                   ring_dilation, ring_gap, neighbor_gap, use_ellipse_cb,
                   btn_ring_preview, btn_ring_sweep,
                   btn_time_axis, lbl_time_axis,
-                  btn_erk, btn_53bp1], collapsed=True),
+                  btn_erk, btn_53bp1, btn_foci], collapsed=True),
     ]
     stats_host = QWidget()
     _slay = QVBoxLayout(stats_host)

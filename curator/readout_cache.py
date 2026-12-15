@@ -273,3 +273,26 @@ def channel_readout(csv_path, params, stack, mask, cell_mask=None, links=None,
     if meta.get("frozen"):
         table.attrs["texture"] = meta["frozen"]
     return table, n
+
+
+def morphometry_readout(csv_path, mask):
+    """Per-(frame, track_id) nuclear morphometry, recomputing only edited frames.
+
+    Cached next to the exported tables when ``write_all(..., cache=True)`` runs,
+    so saving after editing a single frame does not re-run ``regionprops`` and
+    minimum-rotated-rectangle fits over the whole movie.
+    """
+    from . import analysis
+    T = mask.shape[0]
+    params = {"kind": "morphometry", "version": VERSION}
+    hashes = frame_hashes(mask)
+
+    def compute(frames, frozen):
+        sel, idx = _subset(frames, T)
+        out = analysis.nuclear_morphometry(mask[sel])
+        if not out.empty:
+            out = out.copy()
+            out["frame"] = idx[out["frame"].to_numpy(dtype=int)]
+        return out, None
+
+    return _update(csv_path, params, hashes, None, compute)

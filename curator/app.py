@@ -14,27 +14,40 @@ import argparse
 
 import pandas as pd
 
-# Bare Qt bootstrap FIRST.
-from qtpy.QtWidgets import QApplication
+# Headless CLI subcommands (``napari-trace export|triage|summary|aggregate|compare``)
+# must work on servers with no display, so skip creating a QApplication when one
+# is invoked directly. Importing ``curator.app`` normally (including from GUI
+# tests) still creates QApplication first, before anything touches Qt.
+_HEADLESS_CLI = len(sys.argv) > 1 and sys.argv[1] in {
+    "export", "triage", "summary", "aggregate", "compare",
+}
+
+if not _HEADLESS_CLI:
+    # Bare Qt bootstrap FIRST.
+    from qtpy.QtWidgets import QApplication
+    from qtpy.QtWidgets import QFileDialog, QMessageBox, QDialog  # noqa: E402
+else:
+    QApplication = QFileDialog = QMessageBox = QDialog = None
 
 
 def _ensure_qt_app():
-    app = QApplication.instance()
+    from qtpy.QtWidgets import QApplication as _QApp
+    app = _QApp.instance()
     if app is None:
-        app = QApplication(sys.argv)
+        app = _QApp(sys.argv)
     return app
 
 
-_qt_app = _ensure_qt_app()
-
-# Safe to import Qt-dependent code only after the app exists.
-from qtpy.QtWidgets import QFileDialog, QMessageBox, QDialog  # noqa: E402
+_qt_app = None if _HEADLESS_CLI else _ensure_qt_app()
 
 from . import config  # noqa: E402
 from .config import COL_FRAME, Thresholds  # noqa: E402
-from . import data_io, io_adapters, treatment as treat  # noqa: E402
+from . import autosave, data_io, io_adapters, treatment as treat  # noqa: E402
 from .state import CuratorState  # noqa: E402
-from .dialogs import ColumnMappingDialog, TreatmentDialog, ask_stack_or_folder  # noqa: E402
+if not _HEADLESS_CLI:
+    from .dialogs import ColumnMappingDialog, TreatmentDialog, ask_stack_or_folder  # noqa: E402
+else:
+    ColumnMappingDialog = TreatmentDialog = ask_stack_or_folder = None
 
 
 def ask_file(title, folder, file_filter):
@@ -75,6 +88,10 @@ def _print_versions():
 
 
 def main():
+    from . import cli
+    if len(sys.argv) > 1 and sys.argv[1] in cli.CLI_SUBCOMMANDS:
+        raise SystemExit(cli.main(sys.argv[1:]))
+
     _ensure_qt_app()
     _print_versions()
 
@@ -168,6 +185,30 @@ def main():
     # Saves never overwrite the inputs: in place they go to *_curated files.
     csv_path, mask_path = data_io.curated_paths(
         work_dir, csv_path, mask_path, mask_built=mask_folder is not None)
+
+    # Crash-recovery check: only triggers when an earlier session died with
+    # unsaved edits (normal SAVE ALL clears the recovery folder).
+    rec = autosave.recovery_info(work_dir, curated_csv=csv_path)
+    if rec:
+        box = QMessageBox(None)
+        box.setWindowTitle("Recover unsaved session?")
+        box.setIcon(QMessageBox.Question)
+        box.setText(f"An autosaved table from {rec.get('saved_at', 'an earlier session')} "
+                    f"({rec.get('rows', '?')} rows) is newer than the last saved CSV.")
+        box.setInformativeText("Restore the autosaved tracking table?\n"
+                               "(Choosing No discards the autosave and opens the saved file.)")
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        box.setDefaultButton(QMessageBox.Yes)
+        if box.exec_() == QMessageBox.Yes:
+            try:
+                rec_df = autosave.load_autosave(work_dir)
+                if rec_df is not None and not rec_df.empty:
+                    df = rec_df
+                    print(f"Restored autosaved table ({len(df)} rows).")
+            except Exception as exc:
+                print(f"Could not load autosave: {exc}")
+        else:
+            autosave.clear_autosave(work_dir)
 
     # -- image/mask coherence: warn (don't block) before going further --
     if warnings:
