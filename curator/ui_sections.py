@@ -7,7 +7,7 @@ from __future__ import annotations
 from magicgui.widgets import Container
 from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
-    QComboBox, QGroupBox, QLabel, QScrollArea, QVBoxLayout, QWidget,
+    QComboBox, QGroupBox, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 try:
@@ -61,9 +61,16 @@ def build_scrollable_panel(header_widget: QWidget, sections: list[QWidget],
 
     for lab in host.findChildren(QLabel):
         lab.setWordWrap(True)
+        # magicgui gives QLabel horizontal Fixed policy, so a long status line
+        # widens the dock's minimumSizeHint on Linux/real fonts even with
+        # wordWrap=True. Ignoring horizontal hint on non-field-name labels lets
+        # them wrap cleanly to the dock width without ever widening the column.
+        if not lab.text().endswith(":"):
+            lab.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Minimum)
     for cb in host.findChildren(QComboBox):
         cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         cb.setMinimumContentsLength(8)
+        cb.setSizePolicy(QSizePolicy.Ignored, cb.sizePolicy().verticalPolicy())
 
     sc = QScrollArea()
     sc.setWidgetResizable(True)
