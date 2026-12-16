@@ -34,6 +34,7 @@ validate that accepted batch with a random sample and an empirical error rate.
 - [Recommended first-time workflow](#recommended-first-time-workflow)
 - [Headless CLI & batch workflows](#headless-cli--batch-workflows)
 - [Known limitations](#known-limitations)
+- [Changes in 0.14.2](#changes-in-0142)
 - [Changes in 0.14.1](#changes-in-0141)
 - [Changes in 0.14.0](#changes-in-0140)
 - [Changes in 0.13.8](#changes-in-0138)
@@ -87,6 +88,12 @@ validate that accepted batch with a random sample and an empirical error rate.
   badly segmented cells (with their own ID) and over cells nobody segmented
   (with a fresh ID), then finish. Only the painted cells are refined: each keeps
   the pixels brighter than an Otsu threshold computed inside its own paint.
+- **Multi-treatment & multi-cycle phase schedules:** define one or more
+  sequential treatments (e.g., `starvation` followed by `TMZ`), repeated drug
+  cycles with custom washout/recovery intervals, or overlapping co-treatments
+  (`A + B`), persisted in `curator_meta.json` and automatically shaded and
+  grouped across all plots and biostatistics (including `phase:<name>`
+  event alignment).
 - Statistics: lifetime, migration, motility, area, growth, outcomes, divisions,
   MSD, a temporal-gradient boxplot, per-cell trajectory plots, custom plots,
   automatic non-parametric statistical tests (**Mann-Whitney U**,
@@ -1458,6 +1465,16 @@ napari-trace compare ./session_curator_A ./session_curator_B --frame-tol 2 --out
   prediction. This is intended (it prevents overshoot), but it means choosing
   "spline" does not guarantee a curved fill — the status message names the method
   actually used per fill.
+
+---
+
+## Changes in 0.14.2
+
+- **Multi-treatment & multi-cycle phase schedules:**
+  - `TreatmentDialog` (both on folder load and via **Set treatment**) now accepts an editable table of **one or more treatment/phase windows** (`name`, `start frame`, `end frame`) with configurable labels before the first treatment (default: `control`) and between/after cycles (default: `washout`, or custom e.g. `recovery`).
+  - Supports sequential protocols (e.g. `starvation` → `TMZ` → `washout`), repeated treatment cycles (`TMZ` → `recovery` → `TMZ`), and overlapping co-treatments (combined automatically as `A + B`).
+  - Persists the full schedule in `curator_meta.json` (`treatment_config`) so reopening a curated folder restores every phase and cycle; legacy single-window dicts (`{mode, start, end}`) remain 100% backward-compatible.
+  - All time-axis plots (`growth`, `divisions`, `trajectories`, `track_plots`), group boxplots (`lifetime`, `migration`, `motility`, `temporal gradient`, `Compare cell`) and biostatistics (`Align t=0 to: phase:<name>` and `Paired phase transition`) support arbitrary custom phase names with distinct, deterministic colors.
 
 ---
 
