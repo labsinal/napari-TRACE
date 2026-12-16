@@ -64,18 +64,35 @@ def _final_outcome_per_track(df):
 
 
 def _shade_treatment(ax, treatment_config, max_frame):
-    """Pink TMZ-style shading for the treated (and washout) window.
+    """Shading for one or more treatment/phase windows on track plots.
 
-    Accepts the same ``treatment_config`` dict the rest of the app uses
-    ({'mode', 'start', 'end'}); a None config is a safe no-op.
+    Accepts both legacy ``{'mode', 'start', 'end'}`` and multi-phase schedules
+    (``{'phases': [{'name', 'start', 'end'}, ...]}``); a None config is a no-op.
     """
-    if not treatment_config or treatment_config.get("mode") != TREAT_TREATED:
+    from . import treatment as treat_mod
+    phases = treat_mod.phases_from_config(treatment_config)
+    if not phases:
         return
-    start = treatment_config.get("start", 0)
-    end = treatment_config.get("end", max_frame)
-    ax.axvspan(start, end, color="#F4A6A6", alpha=0.18, zorder=0, label="TMZ")
-    if 0 <= end < max_frame:
-        ax.axvspan(end, max_frame, color="#F4A6A6", alpha=0.08, zorder=0)
+    if len(phases) == 1 and phases[0]["name"] == TREAT_TREATED:
+        start = phases[0]["start"]
+        end = max_frame if phases[0]["end"] < 0 else phases[0]["end"]
+        ax.axvspan(start, end, color="#F4A6A6", alpha=0.18, zorder=0, label="TMZ")
+        if 0 <= end < max_frame:
+            ax.axvspan(end, max_frame, color="#F4A6A6", alpha=0.08, zorder=0)
+        return
+
+    seen: set[str] = set()
+    color_idx: dict[str, int] = {}
+    for p in phases:
+        name = p["name"]
+        if name not in color_idx:
+            color_idx[name] = len(color_idx)
+        start = p["start"]
+        end = max_frame if p["end"] < 0 else p["end"]
+        lbl = name if name not in seen else None
+        seen.add(name)
+        ax.axvspan(start, end, color=treat_mod.phase_color(name, color_idx[name]),
+                   alpha=0.16, zorder=0, label=lbl)
 
 
 def _outcome_legend(ax):

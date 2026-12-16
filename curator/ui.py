@@ -870,9 +870,21 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
             treatment_config.clear()
             treatment_config.update(dlg.get_config())
             treat.apply_treatment(state.df, treatment_config)
+            try:
+                from . import data_io
+                meta = data_io.read_meta(work_dir)
+                meta["treatment_config"] = dict(treatment_config)
+                data_io.write_meta(work_dir, meta)
+            except Exception:
+                pass
             update_visuals()
-            audit.record("set_treatment", detail=str(dict(treatment_config)))
-            show_info("Treatment updated.")
+            try:
+                ev_align_event_cb.reset_choices()
+            except Exception:
+                pass
+            desc = treat.describe_config(treatment_config)
+            audit.record("set_treatment", detail=desc)
+            show_info(f"Treatment updated: {desc}")
 
     @flag_filter.changed.connect
     def on_filter(value):
@@ -2543,8 +2555,16 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
     btn_stats_cif = PushButton(text="Competing risks (CIF)")
     btn_stats_imt = PushButton(text="Cell cycle (IMT) & generations")
     btn_stats_sisters = PushButton(text="Sister-cell correlation")
+    def _ev_align_event_choices(_widget=None):
+        opts = list(biostats.EVENT_CHOICES)
+        for p in treat.phases_from_config(treatment_config):
+            key = f"phase:{p['name']}"
+            if key not in opts:
+                opts.append(key)
+        return opts
+
     ev_align_event_cb = ComboBox(label="Align t=0 to:",
-                                 choices=list(biostats.EVENT_CHOICES))
+                                 choices=_ev_align_event_choices)
     ev_align_col_cb = ComboBox(label="Aligned metric:",
                                choices=["area_px", "nii", "circularity", "roundness", "aspect"])
     btn_stats_ev_align = PushButton(text="Event-aligned trajectory")
@@ -2826,10 +2846,16 @@ def build_viewer(state, images, csv_path, mask_path, work_dir,
 
     @btn_stats_paired.clicked.connect
     def _s_paired():
+        d = stats_df()
+        pa, pb = config.TREAT_CONTROL, config.TREAT_TREATED
+        if COL_TREATMENT in d.columns:
+            avail = list(dict.fromkeys(str(v) for v in d[COL_TREATMENT].dropna()))
+            if not ({pa, pb} <= set(avail)) and len(avail) >= 2:
+                pa, pb = avail[0], avail[1]
         try:
             fig = biostats.paired_phase_figure(
-                stats_df(), value_col=ev_align_col_cb.value,
-                mask=state.mask)
+                d, value_col=ev_align_col_cb.value,
+                phase_a=pa, phase_b=pb, mask=state.mask)
             stats.show(fig)
         except Exception as exc:
             show_error(str(exc))

@@ -628,9 +628,18 @@ def align_to_event(df: pd.DataFrame,
 
     parts = []
     treat_start = None
-    if ev == "treatment_start":
-        if treatment_config and treatment_config.get("mode") == TREAT_TREATED:
-            treat_start = int(treatment_config["start"])
+    if ev == "treatment_start" or ev.startswith("phase:"):
+        from . import treatment as treat_mod
+        phases = treat_mod.phases_from_config(treatment_config)
+        if ev.startswith("phase:"):
+            target_phase = ev.split(":", 1)[1].strip().lower()
+            hits = [p["start"] for p in phases if p["name"].lower() == target_phase]
+            if hits:
+                treat_start = int(min(hits))
+            else:
+                raise ValueError(f"Phase '{target_phase}' not found in treatment schedule.")
+        elif phases:
+            treat_start = int(min(p["start"] for p in phases))
         else:
             raise ValueError("No treatment start frame configured.")
 
@@ -642,7 +651,7 @@ def align_to_event(df: pd.DataFrame,
         elif ev == "birth":
             if COL_PARENT in g.columns and (g[COL_PARENT] > 0).any():
                 t0 = int(g[COL_FRAME].min())
-        elif ev == "treatment_start":
+        elif ev == "treatment_start" or ev.startswith("phase:"):
             t0 = treat_start
         else:
             raise ValueError(f"Unknown event '{event}'. Choose from {EVENT_CHOICES}.")

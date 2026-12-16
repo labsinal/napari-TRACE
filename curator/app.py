@@ -269,12 +269,19 @@ def main():
     else:
         print("Using fixed default thresholds (--no-auto-thresholds).")
 
-    # -- treatment setup --
+    # -- treatment setup (restore saved multi-phase schedule when reopening) --
     max_frame = int(df[COL_FRAME].dropna().max()) if not df.empty else 0
-    treatment_config = treat.default_config()
-    tdlg = TreatmentDialog(max_frame)
+    saved_treat = data_io.read_meta(work_dir).get("treatment_config")
+    treatment_config = saved_treat if isinstance(saved_treat, dict) else treat.default_config()
+    tdlg = TreatmentDialog(max_frame, config_dict=treatment_config)
     if tdlg.exec_() == QDialog.Accepted:
         treatment_config = tdlg.get_config()
+        try:
+            _m = data_io.read_meta(work_dir)
+            _m["treatment_config"] = treatment_config
+            data_io.write_meta(work_dir, _m)
+        except Exception:
+            pass
     df = treat.apply_treatment(df, treatment_config)
 
     # -- build state and launch UI --

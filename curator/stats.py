@@ -140,8 +140,9 @@ def box_with_points(ax, groups, title, ylabel, show_stats: bool = True):
     positions = list(range(1, len(labels) + 1))
     bp = ax.boxplot(data, positions=positions, widths=0.5,
                     patch_artist=True, showfliers=False)
-    for patch, lab in zip(bp["boxes"], labels):
-        patch.set_facecolor(GROUP_COLORS.get(lab, "#9E9E9E"))
+    from . import treatment as treat_mod
+    for idx, (patch, lab) in enumerate(zip(bp["boxes"], labels)):
+        patch.set_facecolor(GROUP_COLORS.get(lab) or treat_mod.phase_color(lab, idx))
         patch.set_alpha(0.6)
     for med in bp["medians"]:
         med.set_color("black")
@@ -173,20 +174,53 @@ def box_with_points(ax, groups, title, ylabel, show_stats: bool = True):
 
 
 def shade_treatment(ax, treatment_config, max_frame):
-    """Shade treated and washout windows on a time-axis plot.
+    """Shade one or more treatment/phase windows (plus between/after gaps) on a time-axis plot.
 
-    A missing config means "no phases defined", which is a control-only movie,
-    not an error: nothing to shade, and the plot around it stays valid.
+    Supports both legacy single-window dicts (``{mode, start, end}``) and
+    multi-phase schedules (``{phases: [{name, start, end}, ...]}``). A missing
+    or control-only config is a safe no-op.
     """
-    if not treatment_config:
+    from . import treatment as treat_mod
+    phases = treat_mod.phases_from_config(treatment_config)
+    if not phases:
         return
-    if treatment_config.get("mode") != TREAT_TREATED:
-        return
-    start = treatment_config["start"]
-    end = treatment_config["end"]
-    ax.axvspan(start, end, color=GROUP_COLORS[TREAT_TREATED], alpha=0.12, label="treated")
-    if 0 <= end < max_frame:
-        ax.axvspan(end, max_frame, color=GROUP_COLORS[TREAT_WASHOUT], alpha=0.12, label="washout")
+
+    seen_labels: set[str] = set()
+    color_idx: dict[str, int] = {}
+    covered: list[tuple[int, int]] = []
+    for p in phases:
+        name = p["name"]
+        if name not in color_idx:
+            color_idx[name] = len(color_idx)
+        start = p["start"]
+        end = max_frame if (p["end"] is None or p["end"] < 0) else p["end"]
+        lbl = name if name not in seen_labels else None
+        seen_labels.add(name)
+        ax.axvspan(start, end, color=treat_mod.phase_color(name, color_idx[name]),
+                   alpha=0.14, label=lbl)
+        covered.append((start, end))
+
+    # Shade gaps between cycles and after the final phase with between_label.
+    covered.sort()
+    merged: list[list[int]] = []
+    for s, e in covered:
+        if merged and s <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    btw = str((treatment_config or {}).get("between_label") or TREAT_WASHOUT)
+    btw_color = treat_mod.phase_color(btw, len(color_idx))
+    gap_spans = []
+    for (_, e1), (s2, _) in zip(merged[:-1], merged[1:]):
+        if s2 > e1:
+            gap_spans.append((e1, s2))
+    if merged and 0 <= merged[-1][1] < max_frame:
+        gap_spans.append((merged[-1][1], max_frame))
+    for gs, ge in gap_spans:
+        lbl = btw if btw not in seen_labels else None
+        seen_labels.add(btw)
+        ax.axvspan(gs, ge, color=btw_color, alpha=0.10, label=lbl)
+
     ax.legend(loc="best", fontsize=8)
 
 
@@ -532,19 +566,39 @@ def _final_outcome_per_track(df):
 
 
 def _shade_tmz(ax, treatment_config):
-    """Shade the treated (TMZ) window as a soft pink band, like the figures.
+    """Shade every treatment/phase window on a trajectory plot.
 
-    Returns the matplotlib handle of the band (or None) so the caller can build
-    a combined legend. Unlike shade_treatment(), this draws no legend itself and
-    uses the figures' pink rather than the by-phase palette.
+    Returns a list of legend handles (one per distinct phase name) or None so
+    the caller can merge them into a combined legend. Single-phase legacy
+    configs keep the soft pink band.
     """
-    if not treatment_config or treatment_config.get("mode") != TREAT_TREATED:
+    from . import treatment as treat_mod
+    phases = treat_mod.phases_from_config(treatment_config)
+    if not phases:
         return None
-    start = treatment_config.get("start", 0)
-    end = treatment_config.get("end", -1)
-    if end is None or end < 0:
-        end = ax.get_xlim()[1]
-    return ax.axvspan(start, end, color="#F4C7C3", alpha=0.5, zorder=0, label="TMZ")
+    if len(phases) == 1 and phases[0]["name"] == TREAT_TREATED:
+        start, end = phases[0]["start"], phases[0]["end"]
+        if end < 0:
+            end = ax.get_xlim()[1]
+        return [ax.axvspan(start, end, color="#F4C7C3", alpha=0.5, zorder=0, label="TMZ")]
+
+    handles = []
+    seen: set[str] = set()
+    color_idx: dict[str, int] = {}
+    xlim_hi = ax.get_xlim()[1]
+    for p in phases:
+        name = p["name"]
+        if name not in color_idx:
+            color_idx[name] = len(color_idx)
+        start = p["start"]
+        end = xlim_hi if p["end"] < 0 else p["end"]
+        lbl = name if name not in seen else None
+        h = ax.axvspan(start, end, color=treat_mod.phase_color(name, color_idx[name]),
+                       alpha=0.22, zorder=0, label=lbl)
+        if name not in seen:
+            seen.add(name)
+            handles.append(h)
+    return handles or None
 
 
 def _label_line_end(ax, x, y, text, color):
@@ -790,7 +844,10 @@ def trajectories(df, mask=None, mode="timeseries", y_col=None,
             handles.append(Line2D([0], [0], color=TRAJ_OUTCOME_COLORS[oc],
                                   lw=2, label=TRAJ_OUTCOME_LABELS[oc]))
     if band is not None:
-        handles.append(band)
+        if isinstance(band, list):
+            handles.extend(band)
+        else:
+            handles.append(band)
     if handles:
         ax.legend(handles=handles, title="Outcome", loc="upper right",
                   fontsize=9, framealpha=0.9)
@@ -899,16 +956,25 @@ def _compare_groups(summary, df):
         # the same phase here as in every summary plot; .first() put a
         # control->treated cell in Control here and Treated there
         phase = summary[COL_TREATMENT].astype(str).to_numpy()
+        seen_vals = set()
         for name, val in (("Control", TREAT_CONTROL), ("Treated", TREAT_TREATED),
                           ("Washout", TREAT_WASHOUT)):
             mask = phase == val
             if mask.any():
                 groups[name] = mask
+                seen_vals.add(val)
+        for val in dict.fromkeys(phase.tolist()):
+            if val and val not in seen_vals and val not in ("nan", "None"):
+                mask = phase == val
+                if mask.any():
+                    groups[val] = mask
+                    seen_vals.add(val)
     return groups
 
 
 def _compare_metric_figure(label, values, groups, target_value, target_id):
     """One page: per-group violin/density of a metric with the cell marked."""
+    from . import treatment as treat_mod
     fig, ax = plt.subplots(figsize=(9, 6))
     names, data, colors, ztexts = [], [], [], []
     for gname, gmask in groups.items():
@@ -918,7 +984,7 @@ def _compare_metric_figure(label, values, groups, target_value, target_id):
             continue
         names.append(gname)
         data.append(v)
-        colors.append(_GROUP_PALETTE.get(gname, "#9E9E9E"))
+        colors.append(_GROUP_PALETTE.get(gname) or treat_mod.phase_color(gname, len(colors)))
         z = _robust_z(target_value, v)
         ztexts.append("Z=n/a" if not np.isfinite(z) else f"Z={z:+.1f}")
 
